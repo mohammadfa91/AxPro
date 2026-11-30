@@ -57,7 +57,7 @@
 ### Lightweight Studio & Layer Editor (`E`)
 - **Non-Destructive Multi-Layer Stack:** Add, duplicate, reorder, merge down, flatten, blend modes (`Normal`, `Multiply`, `Screen`, `Overlay`, `Darken`, `Lighten`), and opacity sliders across every open pane.
 - **Selection & Floating Transform Tools:** Rectangle, Ellipse (`1:1` lock via `Shift`), Freehand Lasso, and Magic Wand (`Ctrl` union / `Alt` subtract), plus non-destructive floating Move, Resize, Mirror-past-zero scaling, custom **Pivot Point** positioning, and exterior corner **Rotation**.
-- **Text Layers (`T`) & 23 Vector Shape Templates (`O`):** Add and re-edit non-destructive **Text Layers** (font family, size, Bold/Italic, alignment, fill & outline colors), and draw **Shapes** (`Filled`, `Outline`, or `Both`) across Basic, Polygon/Star, Arrow, and Callout/Symbol templates with live floating resize/rotate placement.
+- **Text (`T`) & 23 Vector Shape Templates (`O`):** Draw live-editable **Text** (font family, size, Bold/Italic, alignment, fill, outline, opacity) and **Shapes** (`Filled`, `Outline`, or `Both`) across Basic, Polygon/Star, Arrow, and Callout/Symbol templates directly onto the active layer — freely restyle, recolor, resize, move, or rotate until deselected.
 - **Paint & Precision Tools:** Soft radial Brush, `1:1` Pixel Pencil, Eraser, tolerance-aware Paint Bucket, live pixel Eyedropper with floating RGB/Hex preview, `New` canvas (`Ctrl+N`) with OS clipboard dimension auto-detection, and `Save` (`Ctrl+S`) / `Save As` (`Ctrl+Shift+S`) with unsaved-changes close guards.
 - **Real-Time Color & Effects (`Adjust` Tab):** LUT-accelerated Brightness, Contrast, Saturation, Hue Shift, Gamma, Grayscale, Invert, separable 2-pass Gaussian Blur, Sharpen, Auto Levels, Sepia, and Image/Canvas Resize (bilinear or crisp pixel-art resampling).
 
@@ -118,7 +118,7 @@ See the full starter plugin at [`engine/plugins/border_halo_cleaner.py`](engine/
 | **Copy / Cut Selection** | `Ctrl+C` / `Ctrl+X` | **Paste (Floating Move)** | `Ctrl+V` |
 | **Select All / Invert / Deselect** | `Ctrl+A` / `Ctrl+I` / `Ctrl+D` | **Crop to Selection** | `Ctrl+Shift+X` |
 | **Hand / Move / Select Tools** | `H` / `V` / `M` / `L` / `W` | **Brush / Pencil / Eraser / Fill** | `U` / `P` / `N` / `G` |
-| **Shapes / Text Layer Tools** | `O` / `T` | **Eyedropper / Swap Colors** | `I` / `X` |
+| **Shapes / Text Tools** | `O` / `T` | **Eyedropper / Swap Colors** | `I` / `X` |
 | **Zoom Fit / 100% / Backdrop** | `F` / `1` / `C` | **Reset Active Mode to Pan** | `Esc` |
 | **Clear Selection Pixels** | `Delete` | **Diagnostics & Updates** | `F1` |
 

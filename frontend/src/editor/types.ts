@@ -50,10 +50,8 @@ export type ShapeDrawMode = "filled" | "outline" | "both";
 
 export type TextAlignMode = "left" | "center" | "right";
 
-export interface TextLayerMeta {
+export interface TextToolMeta {
   text: string;
-  x: number;
-  y: number;
   fontFamily: string;
   fontSize: number;
   bold: boolean;
@@ -62,6 +60,16 @@ export interface TextLayerMeta {
   color: string;
   strokeColor: string;
   strokeWidth: number;
+  opacity: number; // 0..1
+}
+
+export interface ShapeToolMeta {
+  template: ShapeTemplateId;
+  mode: ShapeDrawMode;
+  primaryColor: string;
+  secondaryColor: string;
+  strokeWidth: number;
+  opacity: number; // 0..1
 }
 
 export interface EditToolSettings {
@@ -127,6 +135,10 @@ export interface FloatingSelectionState {
   pivotOffsetX: number;
   pivotOffsetY: number;
   label: string;
+  /** Present when floating transform represents a live editable vector shape */
+  shapeMeta?: ShapeToolMeta;
+  /** Present when floating transform represents live editable text on the active layer */
+  textMeta?: TextToolMeta;
 }
 
 export interface EditLayer {
@@ -136,8 +148,6 @@ export interface EditLayer {
   opacity: number; // 0..100
   blendMode: EditBlendMode;
   canvas: HTMLCanvasElement;
-  /** Present on non-destructively editable Text Layers */
-  textMeta?: TextLayerMeta;
 }
 
 export interface LayerMetaSnapshot {
@@ -147,7 +157,6 @@ export interface LayerMetaSnapshot {
   opacity: number;
   blendMode: EditBlendMode;
   canvas: HTMLCanvasElement;
-  textMeta?: TextLayerMeta;
 }
 
 export type EditHistoryOp =

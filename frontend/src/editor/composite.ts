@@ -5,12 +5,15 @@ import type {
   EditHistoryOp,
   EditLayer,
   EditSession,
+  EditToolSettings,
   FloatingSelectionState,
   LayerMetaSnapshot,
   SelectionRect,
-  TextLayerMeta,
+  ShapeToolMeta,
+  TextToolMeta,
 } from "./types";
-import { buildTextLayerName, renderTextLayerCanvas } from "./textLayer";
+import { buildShapeFloatingBitmap } from "./shapes";
+import { buildTextFloatingBitmap } from "./textLayer";
 
 const MAX_UNDO_OPS = 30;
 
@@ -173,7 +176,6 @@ function snapshotLayers(layers: EditLayer[]): LayerMetaSnapshot[] {
     opacity: l.opacity,
     blendMode: l.blendMode,
     canvas: cloneLayerCanvas(l.canvas),
-    textMeta: l.textMeta ? { ...l.textMeta } : undefined,
   }));
 }
 
@@ -185,7 +187,6 @@ function restoreFromSnapshot(snaps: LayerMetaSnapshot[]): EditLayer[] {
     opacity: s.opacity,
     blendMode: s.blendMode,
     canvas: cloneLayerCanvas(s.canvas),
-    textMeta: s.textMeta ? { ...s.textMeta } : undefined,
   }));
 }
 
@@ -253,6 +254,7 @@ export function mountFloatingBitmap(
   dx: number,
   dy: number,
   label: string,
+  extras?: { shapeMeta?: ShapeToolMeta; textMeta?: TextToolMeta },
 ): EditSession {
   const session = srcSession.floating ? commitFloatingSelection(srcSession, true) : srcSession;
   const activeLayer =
@@ -278,14 +280,13 @@ export function mountFloatingBitmap(
     pivotOffsetX: 0,
     pivotOffsetY: 0,
     label,
+    shapeMeta: extras?.shapeMeta,
+    textMeta: extras?.textMeta,
   };
   renderFloatingToCanvas(activeLayer.canvas, floating);
 
   return {
     ...session,
-    layers: session.layers.map((l) =>
-      l.id === activeLayer.id && l.textMeta ? { ...l, textMeta: undefined } : l,
-    ),
     selection: {
       width: session.width,
       height: session.height,
@@ -295,6 +296,105 @@ export function mountFloatingBitmap(
     dirty: true,
     revision: session.revision + 1,
   };
+}
+
+function applyUpdatedFloating(
+  session: EditSession,
+  nextFloating: FloatingSelectionState,
+): EditSession {
+  const layer = session.layers.find((l) => l.id === nextFloating.layerId);
+  if (layer) {
+    renderFloatingToCanvas(layer.canvas, nextFloating);
+  }
+  return {
+    ...session,
+    floating: nextFloating,
+    selection: {
+      width: session.width,
+      height: session.height,
+      bounds: {
+        x: Math.round(nextFloating.centerX - nextFloating.width / 2),
+        y: Math.round(nextFloating.centerY - nextFloating.height / 2),
+        w: Math.max(1, Math.round(nextFloating.width)),
+        h: Math.max(1, Math.round(nextFloating.height)),
+      },
+    },
+    dirty: true,
+    revision: session.revision + 1,
+  };
+}
+
+/** Updates an active floating shape or text bitmap live before it is baked/deselected. */
+export function syncFloatingFromToolSettings(
+  session: EditSession,
+  settings: EditToolSettings,
+): EditSession {
+  const f = session.floating;
+  if (!f) return session;
+
+  if (f.shapeMeta) {
+    const nextShapeMeta: ShapeToolMeta = {
+      template: settings.shapeTemplate,
+      mode: settings.shapeMode,
+      primaryColor: settings.primaryColor,
+      secondaryColor: settings.secondaryColor,
+      strokeWidth: settings.shapeStrokeWidth,
+      opacity: settings.opacity / 100,
+    };
+    const nextBitmap = buildShapeFloatingBitmap(f.width, f.height, nextShapeMeta);
+    return applyUpdatedFloating(session, {
+      ...f,
+      label: `Shape: ${settings.shapeTemplate}`,
+      shapeMeta: nextShapeMeta,
+      bitmap: nextBitmap,
+    });
+  }
+
+  if (f.textMeta) {
+    const nextTextMeta: TextToolMeta = {
+      ...f.textMeta,
+      fontFamily: settings.textFontFamily,
+      fontSize: settings.textFontSize,
+      bold: settings.textBold,
+      italic: settings.textItalic,
+      align: settings.textAlign,
+      color: settings.primaryColor,
+      strokeColor: settings.secondaryColor,
+      strokeWidth: settings.textStrokeWidth,
+      opacity: settings.opacity / 100,
+    };
+    return updateFloatingTextMeta(session, nextTextMeta);
+  }
+
+  return session;
+}
+
+/** Updates live text content/style inside the active floating text selection without adding layers. */
+export function updateFloatingTextMeta(
+  session: EditSession,
+  nextMeta: TextToolMeta,
+): EditSession {
+  const f = session.floating;
+  if (!f || !f.textMeta) return session;
+
+  const prevLeft = f.centerX - f.width / 2;
+  const prevTop = f.centerY - f.height / 2;
+  const nextBitmap = buildTextFloatingBitmap(nextMeta);
+  const scaleX = f.origBounds.w > 0 ? f.width / f.origBounds.w : 1;
+  const scaleY = f.origBounds.h > 0 ? f.height / f.origBounds.h : 1;
+  const nextW = Math.max(8, nextBitmap.width * scaleX);
+  const nextH = Math.max(8, nextBitmap.height * scaleY);
+
+  return applyUpdatedFloating(session, {
+    ...f,
+    textMeta: nextMeta,
+    bitmap: nextBitmap,
+    origBounds: { ...f.origBounds, w: nextBitmap.width, h: nextBitmap.height },
+    width: nextW,
+    height: nextH,
+    centerX: prevLeft + nextW / 2,
+    centerY: prevTop + nextH / 2,
+  });
 }
 
 export async function createPastedFloatingSession(
@@ -331,53 +431,6 @@ export async function createPastedFloatingSession(
     bmCtx.drawImage(img, 0, 0, dw, dh);
   }
   return mountFloatingBitmap(session, bitmap, dx, dy, `Paste ${name}`);
-}
-
-/** Creates a dedicated editable Text Layer or updates an existing Text Layer in place. */
-export function upsertTextLayer(
-  srcSession: EditSession,
-  existingLayerId: string | null,
-  meta: TextLayerMeta,
-): EditSession {
-  const session = srcSession.floating ? commitFloatingSelection(srcSession, true) : srcSession;
-  const existingIdx = existingLayerId
-    ? session.layers.findIndex((l) => l.id === existingLayerId)
-    : -1;
-
-  if (existingIdx >= 0) {
-    const oldLayer = session.layers[existingIdx];
-    const nextCanvas = createLayerCanvas(session.width, session.height);
-    renderTextLayerCanvas(nextCanvas, meta);
-    const updated: EditLayer = {
-      ...oldLayer,
-      name: oldLayer.textMeta ? buildTextLayerName(meta.text) : oldLayer.name,
-      canvas: nextCanvas,
-      textMeta: { ...meta },
-    };
-    const nextLayers = session.layers.map((l, idx) => (idx === existingIdx ? updated : l));
-    return commitLayerChange(session, nextLayers, updated.id, "Edit Text Layer");
-  }
-
-  const id = nextLayerId();
-  const canvas = createLayerCanvas(session.width, session.height);
-  renderTextLayerCanvas(canvas, meta);
-  const newLayer: EditLayer = {
-    id,
-    name: buildTextLayerName(meta.text),
-    visible: true,
-    opacity: 100,
-    blendMode: "normal",
-    canvas,
-    textMeta: { ...meta },
-  };
-  const activeIdx = session.layers.findIndex((l) => l.id === session.activeLayerId);
-  const insertAt = activeIdx >= 0 ? activeIdx + 1 : session.layers.length;
-  const nextLayers = [
-    ...session.layers.slice(0, insertAt),
-    newLayer,
-    ...session.layers.slice(insertAt),
-  ];
-  return commitLayerChange(session, nextLayers, id, "Add Text Layer");
 }
 
 export function renderFloatingToCanvas(
@@ -492,6 +545,14 @@ export function commitFloatingSelection(
     return clearSelection && session.selection
       ? { ...session, selection: null, revision: session.revision + 1 }
       : session;
+  }
+
+  // Empty uncommitted text boxes cancel cleanly without recording a no-op Undo step
+  if (floating.textMeta && floating.textMeta.text.trim().length === 0) {
+    const cancelled = cancelFloatingSelection(session);
+    return clearSelection && cancelled.selection
+      ? { ...cancelled, selection: null }
+      : cancelled;
   }
 
   const layer = session.layers.find((l) => l.id === floating.layerId);
@@ -653,7 +714,6 @@ export function duplicateLayer(session: EditSession, layerId: string): EditSessi
     opacity: src.opacity,
     blendMode: src.blendMode,
     canvas: cloneLayerCanvas(src.canvas),
-    textMeta: src.textMeta ? { ...src.textMeta } : undefined,
   };
   const next = [...session.layers.slice(0, idx + 1), copy, ...session.layers.slice(idx + 1)];
   return commitLayerChange(session, next, copyId, "Duplicate Layer");
@@ -700,7 +760,6 @@ export function mergeLayerDown(session: EditSession, layerId: string): EditSessi
     opacity: 100,
     blendMode: "normal",
     canvas: mergedCanvas,
-    textMeta: undefined,
   };
   const next = [
     ...session.layers.slice(0, idx - 1),
@@ -748,9 +807,6 @@ export function commitLayerPatch(
   after: ImageData,
   label: string,
 ): EditSession {
-  const cleanedLayers = session.layers.some((l) => l.id === layerId && l.textMeta)
-    ? session.layers.map((l) => (l.id === layerId ? { ...l, textMeta: undefined } : l))
-    : session.layers;
   const op: EditHistoryOp = {
     kind: "patch",
     layerId,
@@ -762,7 +818,7 @@ export function commitLayerPatch(
     after,
     label,
   };
-  return pushOp({ ...session, layers: cleanedLayers }, op);
+  return pushOp(session, op);
 }
 
 export function clearSelectionPixels(session: EditSession): EditSession {

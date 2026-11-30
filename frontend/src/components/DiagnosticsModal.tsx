@@ -26,7 +26,7 @@ const SHORTCUTS: [string, string][] = [
   ["B", "Before / After Curtain Compare (Pane A vs B)"],
   ["C", "Cycle backdrop (Dark/Light Checker, Black, White)"],
   ["E", "Toggle Edit / Studio Mode"],
-  ["O / T", "Shapes tool / Text Layer tool (Edit Mode)"],
+  ["O / T", "Shapes tool / Text tool (Edit Mode)"],
   ["Ctrl+O", "Open single or multiple images (side by side)"],
   ["Ctrl+Shift+O", "Open folder"],
   ["Ctrl+S / Ctrl+Shift+S", "Save / Save As & Convert Format"],

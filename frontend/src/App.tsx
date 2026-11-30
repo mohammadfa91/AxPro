@@ -69,9 +69,16 @@ import {
   cropSessionToSelection,
   exportSessionPngDataUrl,
   extractSelectionCanvas,
+  syncFloatingFromToolSettings,
 } from "./editor/composite";
 import { invertSelection } from "./editor/paint";
-import type { EditLiveTelemetry, EditSession, EditToolId, EditToolSettings } from "./editor/types";
+import type {
+  EditLiveTelemetry,
+  EditSession,
+  EditToolId,
+  EditToolSettings,
+  FloatingSelectionState,
+} from "./editor/types";
 
 interface PaneState {
   entry: ImageEntry | null;
@@ -1466,11 +1473,11 @@ export default function App() {
             const k = e.key.toLowerCase();
             if (k === "x") {
               e.preventDefault();
-              setEditToolSettings((prev) => ({
-                ...prev,
-                primaryColor: prev.secondaryColor,
-                secondaryColor: prev.primaryColor,
-              }));
+              handleEditToolChange({
+                ...editToolSettings,
+                primaryColor: editToolSettings.secondaryColor,
+                secondaryColor: editToolSettings.primaryColor,
+              });
               break;
             }
             const nextTool = EDIT_TOOL_SHORTCUTS[k];
@@ -1549,17 +1556,25 @@ export default function App() {
     setPanes((prev) => prev.map((p, i) => (i === paneIdx ? { ...p, editSession: next } : p)));
   };
 
+  const canKeepFloatingForTool = (floating: FloatingSelectionState, tool: EditToolId): boolean =>
+    tool === "move" ||
+    (tool === "shape" && Boolean(floating.shapeMeta)) ||
+    (tool === "text" && Boolean(floating.textMeta));
+
   const handleEditToolChange = (next: EditToolSettings) => {
-    if (next.tool !== "move") {
-      // Baking floating transform cleanly when leaving Move tool (allows multi-drag & off-canvas moves prior)
-      setPanes((prev) =>
-        prev.map((p) =>
-          p.editSession?.floating
-            ? { ...p, editSession: commitFloatingSelection(p.editSession, false) }
-            : p,
-        ),
-      );
-    }
+    setPanes((prev) =>
+      prev.map((p, idx) => {
+        const floating = p.editSession?.floating;
+        if (!p.editSession || !floating) return p;
+        if (!canKeepFloatingForTool(floating, next.tool)) {
+          return { ...p, editSession: commitFloatingSelection(p.editSession, false) };
+        }
+        if (idx === activePaneIndex && (floating.shapeMeta || floating.textMeta)) {
+          return { ...p, editSession: syncFloatingFromToolSettings(p.editSession, next) };
+        }
+        return p;
+      }),
+    );
     setEditToolSettings(next);
     if (next.tool !== "hand") {
       setCropActive(false);

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Check, GripHorizontal, X } from "lucide-react";
+import { Check, X } from "lucide-react";
 import type {
   EditLayer,
   EditLiveTelemetry,
@@ -8,19 +8,21 @@ import type {
   EditToolSettings,
   FloatingSelectionState,
   SelectionRect,
-  TextLayerMeta,
+  ShapeToolMeta,
+  TextToolMeta,
 } from "../editor/types";
 import {
+  cancelFloatingSelection,
   cloneLayerCanvas,
   commitFloatingSelection,
   commitLayerPatch,
   liftFloatingSelection,
   mountFloatingBitmap,
   renderFloatingToCanvas,
-  upsertTextLayer,
+  updateFloatingTextMeta,
 } from "../editor/composite";
 import { buildShapeFloatingBitmap, drawStyledShape } from "../editor/shapes";
-import { hitTestTextLayer } from "../editor/textLayer";
+import { buildTextFloatingBitmap } from "../editor/textLayer";
 import {
   buildEllipseSelection,
   buildLassoSelection,
@@ -378,71 +380,9 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
   const previewSwatchRef = useRef<HTMLSpanElement | null>(null);
   const previewTextRef = useRef<HTMLSpanElement | null>(null);
   const [hoverCursor, setHoverCursor] = useState<string>("crosshair");
-  const [textDraft, setTextDraft] = useState<{
-    editingLayerId: string | null;
-    meta: TextLayerMeta;
-  } | null>(null);
   const textAreaRef = useRef<HTMLTextAreaElement | null>(null);
-  const textDragRef = useRef<{
-    startClientX: number;
-    startClientY: number;
-    origX: number;
-    origY: number;
-  } | null>(null);
 
   const isPanPassive = spacePanning || toolSettings.tool === "hand";
-
-  const commitActiveTextDraft = (targetSession: EditSession = session): EditSession => {
-    if (!textDraft) return targetSession;
-    const trimmed = textDraft.meta.text;
-    const settled =
-      trimmed.trim().length > 0
-        ? upsertTextLayer(targetSession, textDraft.editingLayerId, textDraft.meta)
-        : targetSession;
-    setTextDraft(null);
-    return settled;
-  };
-
-  // Keep open inline text draft synced with toolbar font/size/alignment/color controls
-  useEffect(() => {
-    if (!textDraft || toolSettings.tool !== "text") return;
-    setTextDraft((prev) =>
-      prev
-        ? {
-            ...prev,
-            meta: {
-              ...prev.meta,
-              fontFamily: toolSettings.textFontFamily,
-              fontSize: toolSettings.textFontSize,
-              bold: toolSettings.textBold,
-              italic: toolSettings.textItalic,
-              align: toolSettings.textAlign,
-              color: toolSettings.primaryColor,
-              strokeColor: toolSettings.secondaryColor,
-              strokeWidth: toolSettings.textStrokeWidth,
-            },
-          }
-        : null,
-    );
-  }, [
-    toolSettings.tool,
-    toolSettings.textFontFamily,
-    toolSettings.textFontSize,
-    toolSettings.textBold,
-    toolSettings.textItalic,
-    toolSettings.textAlign,
-    toolSettings.primaryColor,
-    toolSettings.secondaryColor,
-    toolSettings.textStrokeWidth,
-  ]);
-
-  // Auto-commit active inline text when switching away from the Text tool
-  useEffect(() => {
-    if (toolSettings.tool !== "text" && textDraft) {
-      const next = commitActiveTextDraft(session);
-      if (next !== session) onUpdateSession(next);
-    }
-  }, [toolSettings.tool]);
 
   // Active box for Move handles (live drag box > session.floating > active selection in Move mode)
   const getVisibleTransformBox = (): TransformBox | null => {
@@ -915,6 +855,13 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       next.height = magH;
       next.flipX = Boolean(orig.flipX) !== (sx !== 0 && signX < 0);
       next.flipY = Boolean(orig.flipY) !== (sy !== 0 && signY < 0);
+      if (orig.shapeMeta) {
+        next.bitmap = buildShapeFloatingBitmap(
+          Math.max(1, magW),
+          Math.max(1, magH),
+          orig.shapeMeta,
+        );
+      }
     }
 
     drag.liveFloating = next;
@@ -931,17 +878,28 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       setHoverCursor("grab");
       return;
     }
-    if (toolSettings.tool === "move" || (toolSettings.tool === "shape" && session.floating)) {
+    if (
+      toolSettings.tool === "move" ||
+      ((toolSettings.tool === "shape" || toolSettings.tool === "text") && session.floating)
+    ) {
       const box = getVisibleTransformBox();
       if (!box) {
-        setHoverCursor(toolSettings.tool === "move" ? "move" : "crosshair");
+        setHoverCursor(
+          toolSettings.tool === "move" ? "move" : toolSettings.tool === "text" ? "text" : "crosshair",
+        );
         return;
       }
       const hit = hitTestMoveBox(x, y, box, zoom);
       if (hit.kind === "pivot") setHoverCursor("crosshair");
       else if (hit.kind === "resize") setHoverCursor(cursorForResizeHandle(hit.sx, hit.sy, box.rotationRad));
       else if (hit.kind === "rotate") {
-        setHoverCursor(toolSettings.tool === "move" ? ROTATE_CURSOR : "crosshair");
+        setHoverCursor(
+          toolSettings.tool === "move"
+            ? ROTATE_CURSOR
+            : toolSettings.tool === "text"
+              ? "text"
+              : "crosshair",
+        );
       } else setHoverCursor("move");
       return;
     }
@@ -1030,46 +988,52 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     }
 
     if (t === "text") {
-      const hadOpenDraft = Boolean(textDraft);
-      const settledText = commitActiveTextDraft(
-        session.floating ? commitFloatingSelection(session, true) : session,
-      );
-      if (settledText !== session) {
-        onUpdateSession(settledText);
-      }
-      if (!inBounds) {
-        if (!hadOpenDraft && (settledText.selection || settledText.floating)) {
-          onUpdateSession(commitFloatingSelection(settledText, true));
+      if (session.floating?.textMeta) {
+        const mode = hitTestMoveBox(x, y, session.floating, zoom);
+        if (mode.kind !== "rotate") {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          dragRef.current = {
+            kind: "transform",
+            mode,
+            pointerId: e.pointerId,
+            startX: x,
+            startY: y,
+            startInBounds: inBounds,
+            moved: false,
+            origFloating: { ...session.floating },
+            liveFloating: { ...session.floating },
+          };
+          redrawOverlay();
+          return;
         }
+      }
+      const settled = session.floating ? commitFloatingSelection(session, true) : session;
+      if (!inBounds) {
+        if (settled !== session) onUpdateSession(settled);
         return;
       }
-      const existing = hitTestTextLayer(settledText, x, y);
-      if (existing?.textMeta) {
-        if (settledText.activeLayerId !== existing.id) {
-          onUpdateSession({ ...settledText, activeLayerId: existing.id });
-        }
-        setTextDraft({
-          editingLayerId: existing.id,
-          meta: { ...existing.textMeta },
-        });
-      } else {
-        setTextDraft({
-          editingLayerId: null,
-          meta: {
-            text: "",
-            x: Math.round(x),
-            y: Math.round(y),
-            fontFamily: toolSettings.textFontFamily,
-            fontSize: toolSettings.textFontSize,
-            bold: toolSettings.textBold,
-            italic: toolSettings.textItalic,
-            align: toolSettings.textAlign,
-            color: toolSettings.primaryColor,
-            strokeColor: toolSettings.secondaryColor,
-            strokeWidth: toolSettings.textStrokeWidth,
-          },
-        });
-      }
+      const textMeta: TextToolMeta = {
+        text: "",
+        fontFamily: toolSettings.textFontFamily,
+        fontSize: toolSettings.textFontSize,
+        bold: toolSettings.textBold,
+        italic: toolSettings.textItalic,
+        align: toolSettings.textAlign,
+        color: toolSettings.primaryColor,
+        strokeColor: toolSettings.secondaryColor,
+        strokeWidth: toolSettings.textStrokeWidth,
+        opacity: toolSettings.opacity / 100,
+      };
+      const bitmap = buildTextFloatingBitmap(textMeta);
+      const mounted = mountFloatingBitmap(
+        settled,
+        bitmap,
+        Math.round(x),
+        Math.round(y),
+        "Text",
+        { textMeta },
+      );
+      onUpdateSession(mounted);
       window.setTimeout(() => textAreaRef.current?.focus(), 0);
       return;
     }
@@ -1373,20 +1337,22 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
           drag.button === 2 ? toolSettings.secondaryColor : toolSettings.primaryColor;
         const secondary =
           drag.button === 2 ? toolSettings.primaryColor : toolSettings.secondaryColor;
-        const { bitmap, pad } = buildShapeFloatingBitmap(rect.w, rect.h, {
+        const shapeMeta: ShapeToolMeta = {
           template: toolSettings.shapeTemplate,
           mode: toolSettings.shapeMode,
           primaryColor: primary,
           secondaryColor: secondary,
           strokeWidth: toolSettings.shapeStrokeWidth,
           opacity: toolSettings.opacity / 100,
-        });
+        };
+        const bitmap = buildShapeFloatingBitmap(rect.w, rect.h, shapeMeta);
         const mounted = mountFloatingBitmap(
           drag.baseSession,
           bitmap,
-          rect.x - pad,
-          rect.y - pad,
+          rect.x,
+          rect.y,
           `Shape: ${toolSettings.shapeTemplate}`,
+          { shapeMeta },
         );
         onUpdateSession(mounted);
       }
@@ -1436,17 +1402,21 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     redrawOverlay();
   };
 
-  // Compute screen-space anchor for inline Text Layer editor box
+  // Anchor the live text input popover cleanly below the active floating text transform
+  const activeTextMeta = session.floating?.textMeta ?? null;
   const inlineTextPos = (() => {
-    if (!textDraft || !imageBoxRef.current || !containerOverlayRef.current) return null;
+    const f = session.floating;
+    if (!f || !activeTextMeta || !imageBoxRef.current || !containerOverlayRef.current) return null;
     const imgRect = imageBoxRef.current.getBoundingClientRect();
     const hostRect = containerOverlayRef.current.getBoundingClientRect();
     if (imgRect.width <= 0 || imgRect.height <= 0) return null;
     const scaleX = imgRect.width / Math.max(1, session.width);
     const scaleY = imgRect.height / Math.max(1, session.height);
-    const left = imgRect.left - hostRect.left + textDraft.meta.x * scaleX;
-    const top = imgRect.top - hostRect.top + textDraft.meta.y * scaleY;
-    return { left, top, scaleX, scaleY };
+    const rawLeft = imgRect.left - hostRect.left + (f.centerX - f.width / 2) * scaleX;
+    const rawTop = imgRect.top - hostRect.top + (f.centerY + f.height / 2) * scaleY + 10;
+    const left = Math.max(8, Math.min(Math.max(8, hostRect.width - 260), rawLeft));
+    const top = Math.max(8, Math.min(Math.max(8, hostRect.height - 96), rawTop));
+    return { left, top };
   })();
 
   return (
@@ -1466,81 +1436,30 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
         isPanPassive ? "pointer-events-none" : ""
       }`}
     >
-      {/* Inline On-Canvas Text Layer Editor */}
-      {textDraft && inlineTextPos && (
+      {/* Floating live typing bar attached to the active floating Text transform (no extra layer created) */}
+      {activeTextMeta && inlineTextPos && (
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
-          style={{
-            left: `${inlineTextPos.left}px`,
-            top: `${inlineTextPos.top}px`,
-            transform:
-              textDraft.meta.align === "center"
-                ? "translateX(-50%)"
-                : textDraft.meta.align === "right"
-                  ? "translateX(-100%)"
-                  : undefined,
-          }}
-          className="absolute z-40 min-w-[160px] max-w-[460px] rounded-lg border border-sky-400 bg-neutral-950/75 backdrop-blur-xs shadow-2xl overflow-visible"
+          style={{ left: `${inlineTextPos.left}px`, top: `${inlineTextPos.top}px` }}
+          className="absolute z-40 w-[250px] rounded-lg border border-sky-400/80 bg-neutral-950/92 backdrop-blur-xs shadow-2xl overflow-hidden"
         >
-          <div
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              textDragRef.current = {
-                startClientX: e.clientX,
-                startClientY: e.clientY,
-                origX: textDraft.meta.x,
-                origY: textDraft.meta.y,
-              };
-              const onMove = (ev: PointerEvent) => {
-                const td = textDragRef.current;
-                if (!td) return;
-                const dx = (ev.clientX - td.startClientX) / Math.max(0.05, inlineTextPos.scaleX);
-                const dy = (ev.clientY - td.startClientY) / Math.max(0.05, inlineTextPos.scaleY);
-                setTextDraft((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        meta: {
-                          ...prev.meta,
-                          x: Math.round(td.origX + dx),
-                          y: Math.round(td.origY + dy),
-                        },
-                      }
-                    : null,
-                );
-              };
-              const onUp = () => {
-                textDragRef.current = null;
-                window.removeEventListener("pointermove", onMove);
-                window.removeEventListener("pointerup", onUp);
-              };
-              window.addEventListener("pointermove", onMove);
-              window.addEventListener("pointerup", onUp);
-            }}
-            className="h-6 px-2 bg-neutral-900/95 border-b border-neutral-800 flex items-center justify-between gap-2 text-[10px] text-neutral-300 cursor-move rounded-t-lg"
-          >
-            <span className="inline-flex items-center gap-1 text-sky-300 font-medium">
-              <GripHorizontal className="w-3 h-3" />
-              {textDraft.editingLayerId ? "Edit Text Layer" : "New Text Layer"}
-            </span>
+          <div className="h-6 px-2 bg-neutral-900 border-b border-neutral-800 flex items-center justify-between gap-2 text-[10px] text-neutral-300">
+            <span className="text-sky-300 font-medium">Type Text · Drag box above to move</span>
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                onClick={() => {
-                  const next = commitActiveTextDraft(session);
-                  if (next !== session) onUpdateSession(next);
-                }}
-                title="Apply Text (Ctrl+Enter)"
+                onClick={() => onUpdateSession(commitFloatingSelection(session, true))}
+                title="Finish & Deselect (Ctrl+Enter)"
                 className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-sky-500 hover:bg-sky-400 text-neutral-950 font-semibold cursor-pointer"
               >
                 <Check className="w-2.5 h-2.5" />
-                Apply
+                Done
               </button>
               <button
                 type="button"
-                onClick={() => setTextDraft(null)}
-                title="Cancel (Esc)"
+                onClick={() => onUpdateSession(cancelFloatingSelection(session))}
+                title="Cancel text (Esc)"
                 className="p-0.5 rounded text-neutral-400 hover:text-white hover:bg-neutral-800 cursor-pointer"
               >
                 <X className="w-3 h-3" />
@@ -1551,37 +1470,26 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
           <textarea
             ref={textAreaRef}
             rows={2}
-            value={textDraft.meta.text}
+            value={activeTextMeta.text}
             placeholder="Type text..."
             onChange={(e) => {
-              const val = e.target.value;
-              setTextDraft((prev) =>
-                prev ? { ...prev, meta: { ...prev.meta, text: val } } : null,
-              );
+              const updated = updateFloatingTextMeta(session, {
+                ...activeTextMeta,
+                text: e.target.value,
+              });
+              onUpdateSession(updated);
+              onRedrawComposite();
             }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                 e.preventDefault();
-                const next = commitActiveTextDraft(session);
-                if (next !== session) onUpdateSession(next);
+                onUpdateSession(commitFloatingSelection(session, true));
               } else if (e.key === "Escape") {
                 e.preventDefault();
-                setTextDraft(null);
+                onUpdateSession(cancelFloatingSelection(session));
               }
             }}
-            style={{
-              fontFamily: textDraft.meta.fontFamily,
-              fontSize: `${Math.max(12, Math.min(72, Math.round(textDraft.meta.fontSize * zoom)))}px`,
-              fontWeight: textDraft.meta.bold ? 700 : 400,
-              fontStyle: textDraft.meta.italic ? "italic" : "normal",
-              textAlign: textDraft.meta.align,
-              color: textDraft.meta.color,
-              WebkitTextStroke:
-                textDraft.meta.strokeWidth > 0
-                  ? `${Math.max(1, textDraft.meta.strokeWidth * zoom)}px ${textDraft.meta.strokeColor}`
-                  : undefined,
-            }}
-            className="w-full min-w-[200px] bg-transparent px-2 py-1.5 leading-tight focus:outline-none resize both select-text"
+            className="w-full bg-transparent px-2 py-1.5 text-xs text-neutral-100 leading-snug focus:outline-none resize-y select-text"
           />
         </div>
       )}

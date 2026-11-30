@@ -51,7 +51,7 @@ const TOOL_NAMES: Record<EditToolSettings["tool"], string> = {
   bucket: "Paint Bucket",
   eyedropper: "Eyedropper",
   shape: "Shapes",
-  text: "Text Layer",
+  text: "Text",
 };
 
 const SHAPE_MODES: Array<{ id: ShapeDrawMode; label: string }> = [
@@ -114,10 +114,17 @@ export function EditToolOptionsBar({
   onCancelFloating,
 }: EditToolOptionsBarProps) {
   const t = settings.tool;
+  const showShapeControls = t === "shape" || (t === "move" && Boolean(floating?.shapeMeta));
+  const showTextControls = t === "text" || (t === "move" && Boolean(floating?.textMeta));
   const showSize = t === "brush" || t === "pencil" || t === "eraser";
   const showHardness = t === "brush" || t === "eraser";
   const showOpacity =
-    t === "brush" || t === "pencil" || t === "eraser" || t === "bucket" || t === "shape";
+    t === "brush" ||
+    t === "pencil" ||
+    t === "eraser" ||
+    t === "bucket" ||
+    showShapeControls ||
+    showTextControls;
   const showTolerance = t === "bucket" || t === "wand";
 
   const [shapeMenuOpen, setShapeMenuOpen] = useState(false);
@@ -141,8 +148,8 @@ export function EditToolOptionsBar({
   }, [shapeMenuOpen]);
 
   useEffect(() => {
-    if (t !== "shape" && shapeMenuOpen) setShapeMenuOpen(false);
-  }, [t, shapeMenuOpen]);
+    if (!showShapeControls && shapeMenuOpen) setShapeMenuOpen(false);
+  }, [showShapeControls, shapeMenuOpen]);
 
   const currentShapeSpec =
     SHAPE_TEMPLATES.find((s) => s.id === settings.shapeTemplate) ?? SHAPE_TEMPLATES[0];
@@ -226,7 +233,7 @@ export function EditToolOptionsBar({
             Drag to pan · Wheel to zoom · Hold Alt in paint tools to pick color
           </span>
         )}
-        {t === "move" && (
+        {t === "move" && !showShapeControls && !showTextControls && (
           <span className="text-neutral-400">
             Drag inside to move · Edge/corner handles resize · Center circle = pivot · Drag outside corners to rotate
           </span>
@@ -253,7 +260,7 @@ export function EditToolOptionsBar({
           </div>
         )}
 
-        {t === "shape" && (
+        {showShapeControls && (
           <div className="flex items-center gap-2.5">
             <button
               ref={shapeBtnRef}
@@ -321,7 +328,7 @@ export function EditToolOptionsBar({
           </div>
         )}
 
-        {t === "text" && (
+        {showTextControls && (
           <div className="flex items-center gap-2">
             <select
               value={settings.textFontFamily}

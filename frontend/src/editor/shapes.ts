@@ -235,26 +235,20 @@ export function drawStyledShape(
   ctx.restore();
 }
 
-/** Creates an exact-sized standalone bitmap for floating transform placement of a shape. */
+/** Creates an exact-sized standalone bitmap for live floating transform placement of a shape. */
 export function buildShapeFloatingBitmap(
   boxW: number,
   boxH: number,
   opts: RenderShapeOptions,
-): { bitmap: HTMLCanvasElement; pad: number } {
-  const sw = opts.mode === "filled" ? 0 : Math.max(1, opts.strokeWidth);
-  const pad = Math.ceil(sw / 2) + 2;
-  const w = Math.max(1, Math.round(boxW)) + pad * 2;
-  const h = Math.max(1, Math.round(boxH)) + pad * 2;
+): HTMLCanvasElement {
+  const w = Math.max(1, Math.round(boxW));
+  const h = Math.max(1, Math.round(boxH));
   const canvas = document.createElement("canvas");
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext("2d");
   if (ctx) {
-    drawStyledShape(ctx, pad, pad, Math.max(1, boxW), Math.max(1, boxH), {
-      ...opts,
-      // Keep inset at 0 since pad already surrounds the stroke cleanly
-      mode: opts.mode,
-    });
+    drawStyledShape(ctx, 0, 0, w, h, opts);
   }
-  return { bitmap: canvas, pad };
+  return canvas;
 }

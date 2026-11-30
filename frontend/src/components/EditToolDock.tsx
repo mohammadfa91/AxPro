@@ -42,7 +42,7 @@ const TOOL_GROUPS: Array<
   ],
   [
     { id: "shape", label: "Shapes (Filled / Outline / Both)", shortcut: "O", icon: Shapes },
-    { id: "text", label: "Text Layer Tool", shortcut: "T", icon: Type },
+    { id: "text", label: "Text Tool (Draw on active layer)", shortcut: "T", icon: Type },
   ],
 ];
 
