@@ -23,6 +23,7 @@ engine/ai_cache/
 .env
 .env.*
 *.log
+.tmp_*
 .DS_Store
 Thumbs.db
 .vscode/

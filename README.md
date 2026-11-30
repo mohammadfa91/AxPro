@@ -22,8 +22,17 @@
 
 ---
 
-<!-- Tip: Replace this block with a 20-30s screen recording GIF/MP4 dragged directly into GitHub before publishing! -->
+<div align="center">
+  <img src="docs/media/axpro-demo.gif" alt="AxPro Live Demo — Curtain Compare, Floating Transform & Real-Time Adjustments" width="900" />
+</div>
+
 > **Built to stay fast.** Opens folders instantaneously in Viewer Mode, toggles into multi-pane Layer Editing with a single keypress (`E`), and delegates heavy computer vision and format encoding to a lazy local Python engine.
+
+## Screenshots
+
+| Before / After Curtain Compare | Floating Selection, Pivot & Rotation | Real-Time Scoped Color Adjustments |
+| :---: | :---: | :---: |
+| <img src="docs/media/axpro-compare.png" alt="Curtain Compare" width="290" /> | <img src="docs/media/axpro-edit.png" alt="Edit Mode Floating Transform" width="290" /> | <img src="docs/media/axpro-adjust.png" alt="Live Color & Tone Adjustments" width="290" /> |
 
 ## Why AxPro?
 

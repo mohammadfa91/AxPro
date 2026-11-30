@@ -1,0 +1,17 @@
+name: Feature / Plugin Request
+description: Suggest a new editor feature, export format, or Python plugin idea
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature or Plugin Summary
+      description: Describe the workflow improvement or tool you would like in AxPro.
+    validations:
+      required: true
+  - type: textarea
+    id: usecase
+    attributes:
+      label: Why is it useful?
+      description: Share your workflow (photo viewing, asset editing, sprites, batch export, etc.).
