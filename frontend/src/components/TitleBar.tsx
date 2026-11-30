@@ -121,6 +121,14 @@ export function TitleBar({
             Starting Engine...
           </span>
         )}
+        {!engine.ready && engine.error && (
+          <span
+            title={engine.error}
+            className="text-[10px] text-neutral-400 shrink-0"
+          >
+            AI Engine Off
+          </span>
+        )}
       </div>
 
       {/* Flexible Drag Handle */}

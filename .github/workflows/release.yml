@@ -49,6 +49,6 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "AxPro v__VERSION__"
-          releaseBody: "Download the Windows installer below. See the README for features, shortcuts, and Python plugin docs."
+          releaseBody: "Download the Windows installer below. Note: early builds are unsigned (SmartScreen: click More info -> Run anyway). Viewer & Canvas2D editing work standalone; install Python 3.11+ to enable local AI & plugin features."
           releaseDraft: true
           prerelease: false

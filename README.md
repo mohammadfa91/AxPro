@@ -157,6 +157,13 @@ The NSIS setup binary will be generated under `src-tauri/target/release/bundle/n
 
 ---
 
+## Windows Installation Notes
+
+- **"Windows protected your PC" (SmartScreen):** Early community releases (`v0.1.x`) are not yet signed with a paid Authenticode certificate, so Windows Defender SmartScreen displays an unrecognized-app prompt on a new PC. Click **More info → Run anyway**, or build the installer directly from source using the steps above.
+- **Python AI Engine (Optional):** Core image viewing, 6-pane curtain comparison, and Canvas2D layer editing run completely standalone with zero Python dependency. If **Python 3.11+** is installed on your machine, the installer automatically configures `%LOCALAPPDATA%\AxPro\engine\.venv`; without Python installed, AxPro switches cleanly to **AI Engine Off** mode rather than blocking editing.
+
+---
+
 ## License
 
 Released under the [MIT License](LICENSE).

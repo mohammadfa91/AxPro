@@ -408,12 +408,65 @@ fn spawn_python_engine(app: tauri::AppHandle, state: EngineState) {
             return;
         };
 
+        fn report_engine_error(app: &tauri::AppHandle, state: &EngineState, error: String) {
+            if let Ok(mut guard) = state.0.lock() {
+                guard.status = EngineStatus {
+                    ready: false,
+                    port: None,
+                    error: Some(error),
+                };
+                let _ = app.emit("axpro://engine-status", guard.status.clone());
+            }
+        }
+
+        fn spawn_stderr_drain(
+            stderr: Option<std::process::ChildStderr>,
+        ) -> std::thread::JoinHandle<String> {
+            std::thread::spawn(move || {
+                let mut collected = String::new();
+                let Some(mut err_pipe) = stderr else {
+                    return collected;
+                };
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = std::io::Read::read(&mut err_pipe, &mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    // Keep the first 4 KiB for startup error diagnostics while draining until EOF.
+                    if collected.len() < 4096 {
+                        collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    }
+                }
+                collected
+            })
+        }
+
+        fn format_engine_exit_error(exit_code: Option<i32>, stderr_text: &str) -> String {
+            let lower = stderr_text.to_lowercase();
+            if lower.contains("python was not found") || lower.contains("microsoft store") {
+                return "Python 3.11+ was not found. Viewer & Canvas2D edit mode work offline; install Python 3.11+ to enable AI tools.".to_string();
+            }
+            if let Some(last_line) = stderr_text
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+            {
+                return format!("Python engine unavailable: {last_line}");
+            }
+            match exit_code {
+                Some(code) => format!("Python engine exited with code {code} before becoming ready."),
+                None => "Python engine stopped before becoming ready.".to_string(),
+            }
+        }
+
         let engine_dir = script_path.parent().unwrap_or_else(|| Path::new("."));
         let mut cmd = Command::new(&python_bin);
         cmd.arg(&script_path)
             .arg("--port")
             .arg("0")
             .current_dir(engine_dir)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -423,23 +476,18 @@ fn spawn_python_engine(app: tauri::AppHandle, state: EngineState) {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
-                if let Ok(mut guard) = state.0.lock() {
-                    guard.status = EngineStatus {
-                        ready: false,
-                        port: None,
-                        error: Some(format!("Failed to start Python engine: {err}")),
-                    };
-                    let _ = app.emit("axpro://engine-status", guard.status.clone());
-                }
+                report_engine_error(&app, &state, format!("Failed to start Python engine: {err}"));
                 return;
             }
         };
 
         let stdout = child.stdout.take();
+        let stderr_handle = spawn_stderr_drain(child.stderr.take());
         if let Ok(mut guard) = state.0.lock() {
             guard.child = Some(child);
         }
 
+        let mut became_ready = false;
         if let Some(out) = stdout {
             let reader = BufReader::new(out);
             for line in reader.lines().map_while(Result::ok) {
@@ -455,11 +503,22 @@ fn spawn_python_engine(app: tauri::AppHandle, state: EngineState) {
                                 guard.status = status.clone();
                             }
                             let _ = app.emit("axpro://engine-status", status);
+                            became_ready = true;
                             break;
                         }
                     }
                 }
             }
+        }
+
+        if !became_ready {
+            let mut child_opt = state.0.lock().ok().and_then(|mut g| g.child.take());
+            let exit_code = child_opt
+                .as_mut()
+                .and_then(|c| c.wait().ok())
+                .and_then(|s| s.code());
+            let stderr_text = stderr_handle.join().unwrap_or_default();
+            report_engine_error(&app, &state, format_engine_exit_error(exit_code, &stderr_text));
         }
     });
 }
