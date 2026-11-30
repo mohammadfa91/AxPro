@@ -42,6 +42,9 @@ jobs:
       - name: Type-check & build frontend
         run: npm --prefix frontend run build
 
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
       - name: Build Tauri bundle
         uses: tauri-apps/tauri-action@v0
         env:
@@ -50,5 +53,5 @@ jobs:
           tagName: v__VERSION__
           releaseName: "AxPro v__VERSION__"
           releaseBody: "Download the Windows installer below. Note: early builds are unsigned (SmartScreen: click More info -> Run anyway). Viewer & Canvas2D editing work standalone; install Python 3.11+ to enable local AI & plugin features."
-          releaseDraft: true
+          releaseDraft: false
           prerelease: false
