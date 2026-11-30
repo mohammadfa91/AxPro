@@ -1,6 +1,6 @@
 [package]
 name = "axpro"
-version = "0.1.1"
+version = "0.1.2"
 description = "AxPro photo viewer and image processing workbench"
 authors = ["AxPro"]
 edition = "2021"
@@ -18,3 +18,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rfd = "0.15"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff", "ico", "tga"] }
+base64 = "0.22"

@@ -13,6 +13,7 @@ import {
   fileExists,
   fileStemOf,
   formatBytes,
+  isTauriRuntime,
   parentDirOf,
   pickSaveFile,
   requestExportPreview,
@@ -94,9 +95,11 @@ export function SaveAsModal({
     [formats, formatId],
   );
 
+  const canExportLocally = engine.ready || isTauriRuntime();
+
   // Debounced live export preview (re-decoded output + byte size)
   useEffect(() => {
-    if (!open || !entry || !engine.ready) return;
+    if (!open || !entry || !canExportLocally) return;
     let cancelled = false;
     setLoadingPreview(true);
     setError(null);
@@ -234,9 +237,9 @@ export function SaveAsModal({
 
           {/* Right: Format & Export Options */}
           <div className="w-full md:w-80 shrink-0 min-h-0 max-h-full p-4 overflow-y-auto flex flex-col gap-4">
-            {!engine.ready && (
+            {!canExportLocally && (
               <div className="p-2.5 rounded-lg bg-amber-950/60 border border-amber-800 text-xs text-amber-200">
-                Waiting for Python engine to finish booting...
+                Waiting for desktop/Python runtime...
               </div>
             )}
 
@@ -459,7 +462,7 @@ export function SaveAsModal({
               </button>
               <button
                 onClick={() => void handleChooseAndSave()}
-                disabled={!engine.ready || !activeSpec || saving}
+                disabled={!canExportLocally || !activeSpec || saving}
                 className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-neutral-950 text-xs font-semibold cursor-pointer"
               >
                 {saving ? (

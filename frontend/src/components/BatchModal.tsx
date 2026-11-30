@@ -360,10 +360,18 @@ export function BatchModal({
                   <option value="trim_alpha">Smart Trim Transparent Edges</option>
                   <option value="pad_square">Trim & Pad to Square</option>
                   <option value="pad_pow2">Trim & Pad to Power-of-2</option>
-                  <option value="bg_remove_parametric">Remove Background (Parametric Fast)</option>
-                  <option value="bg_remove_ai">Remove Background (AI ONNX)</option>
-                  <option value="ai_upscale_2x">AI Upscale 2× (SPAN Fast)</option>
-                  <option value="ai_upscale_4x">AI Upscale 4× (Lite)</option>
+                  <option value="bg_remove_parametric" disabled={!engine.ready}>
+                    Remove Background (Parametric){!engine.ready ? " — Python Engine" : ""}
+                  </option>
+                  <option value="bg_remove_ai" disabled={!engine.ready}>
+                    Remove Background (AI ONNX){!engine.ready ? " — Python Engine" : ""}
+                  </option>
+                  <option value="ai_upscale_2x" disabled={!engine.ready}>
+                    AI Upscale 2× (SPAN Fast){!engine.ready ? " — Python Engine" : ""}
+                  </option>
+                  <option value="ai_upscale_4x" disabled={!engine.ready}>
+                    AI Upscale 4× (Lite){!engine.ready ? " — Python Engine" : ""}
+                  </option>
                 </select>
               </div>
 
@@ -526,7 +534,7 @@ export function BatchModal({
           ) : (
             <button
               onClick={() => void handleStart()}
-              disabled={!engine.ready}
+              disabled={!engine.ready && !isTauriRuntime()}
               className="px-4 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-45 text-neutral-950 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
             >
               <Play className="w-3.5 h-3.5" />

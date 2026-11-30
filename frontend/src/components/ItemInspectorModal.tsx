@@ -9,7 +9,7 @@ import type {
   OverlayBox,
   SeparatedItemMeta,
 } from "../api/axpro";
-import { formatAIModelLabel, pickSaveFile, requestAIAutoName, requestExportSave } from "../api/axpro";
+import { formatAIModelLabel, isTauriRuntime, pickSaveFile, requestAIAutoName, requestExportSave } from "../api/axpro";
 import { GeminiKeyBox } from "./GeminiKeyBox";
 
 interface ItemInspectorModalProps {
@@ -141,8 +141,10 @@ export function ItemInspectorModal({
   const currentName = customNames[box.id] ?? box.default_name;
   const activeSpec = formats.find((f) => f.id === formatId) ?? formats[0] ?? null;
 
+  const canSaveLocally = Boolean(croppedDataUrl && (engine.ready || isTauriRuntime()));
+
   const handleSaveSingle = async () => {
-    if (!croppedDataUrl || !engine.ready) return;
+    if (!croppedDataUrl || !canSaveLocally) return;
     const ext = activeSpec?.default_ext ?? formatId;
     const chosen = await pickSaveFile({
       defaultDir: sourceDir,
@@ -368,7 +370,7 @@ export function ItemInspectorModal({
             <div className="mt-auto space-y-2 pt-2">
               <button
                 onClick={() => void handleSaveSingle()}
-                disabled={!croppedDataUrl || !engine.ready || saving}
+                disabled={!canSaveLocally || saving}
                 className="w-full flex items-center justify-center gap-1.5 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-45 text-neutral-950 text-xs font-semibold cursor-pointer"
               >
                 {saving ? (

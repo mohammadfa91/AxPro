@@ -32,6 +32,7 @@ import {
   getLaunchTarget,
   inspectDroppedPaths,
   isTauriRuntime,
+  NATIVE_EXPORT_FORMATS,
   openPath,
   parentDirOf,
   pickFolder,
@@ -71,6 +72,7 @@ import {
   extractSelectionCanvas,
   syncFloatingFromToolSettings,
 } from "./editor/composite";
+import { nativeTransformImageDataUrl } from "./editor/nativeOps";
 import { invertSelection } from "./editor/paint";
 import type {
   EditLiveTelemetry,
@@ -221,7 +223,7 @@ export default function App() {
     port: null,
     error: null,
   });
-  const [exportFormats, setExportFormats] = useState<ExportFormatSpec[]>([]);
+  const [exportFormats, setExportFormats] = useState<ExportFormatSpec[]>(NATIVE_EXPORT_FORMATS);
   const [tools, setTools] = useState<ToolSchema[]>([]);
   const [pluginErrors, setPluginErrors] = useState<Record<string, string>>({});
   const [pluginsDir, setPluginsDir] = useState<string>("");
@@ -638,21 +640,34 @@ export default function App() {
     }
   }, []);
 
-  // Sync installed version and run a non-blocking update check shortly after startup
+  // Sync installed version, native batch events, and non-blocking update check
   useEffect(() => {
     if (!isTauriRuntime()) return;
     getAppVersion().then(setAppVersion).catch(() => {});
     const timer = window.setTimeout(() => {
       void handleCheckUpdates(true);
     }, 3500);
-    return () => window.clearTimeout(timer);
+    let unlistenBatch: (() => void) | undefined;
+    listen<BatchJobStatus>("axpro://batch-progress", (ev) => {
+      setActiveBatchJob(ev.payload);
+    })
+      .then((fn) => {
+        unlistenBatch = fn;
+      })
+      .catch(() => {});
+    return () => {
+      window.clearTimeout(timer);
+      unlistenBatch?.();
+    };
   }, [handleCheckUpdates]);
 
   // Fetch supported export formats, tools, and subscribe to plugin hot-reload events
   useEffect(() => {
     if (!engine.ready || engine.port == null) return;
     fetchExportFormats(engine)
-      .then((fmts) => setExportFormats(fmts))
+      .then((fmts) => {
+        if (fmts.length > 0) setExportFormats(fmts);
+      })
       .catch(() => {});
 
     const refreshTools = () => {
@@ -916,7 +931,8 @@ export default function App() {
       const ext = (diskTarget?.split(".").pop() || effectiveEntry.ext || "").toLowerCase();
       const matchedFmt = exportFormats.find((f) => f.extensions.includes(ext));
 
-      if (!isDiskPath || !matchedFmt || !engine.ready) {
+      const canSaveLocally = engine.ready || isTauriRuntime();
+      if (!isDiskPath || !matchedFmt || !canSaveLocally) {
         setActivePaneIndex(paneIdx);
         setSaveSuggestSame(true);
         setSaveModalOpen(true);
@@ -1065,15 +1081,23 @@ export default function App() {
 
   const handleTransform = useCallback(
     async (opts: { rotate_deg?: number; flip?: "h" | "v"; crop?: CropSelection }) => {
-      if (!activeEffectiveEntry || !engine.ready) return;
+      if (!activeEffectiveEntry) return;
       setStudioBusy(true);
       try {
-        const src = await entryToImageB64IfNeeded(activeEffectiveEntry, engine);
-        const res = await transformEngineImage(engine, {
-          ...src,
-          ...opts,
-        });
-        pushPaneEdit(activePaneIndex, res.result_data_url, "Transform");
+        const canCanvas = activeEffectiveEntry.browser_native || activeEffectiveEntry.objectUrl;
+        if (canCanvas) {
+          const src = resolveImageSrc(activeEffectiveEntry, engine);
+          if (!src) throw new Error("Image source not ready");
+          const res = await nativeTransformImageDataUrl(src, undefined, opts);
+          pushPaneEdit(activePaneIndex, res.result_data_url, "Transform");
+        } else if (engine.ready) {
+          const src = await entryToImageB64IfNeeded(activeEffectiveEntry, engine);
+          const res = await transformEngineImage(engine, {
+            ...src,
+            ...opts,
+          });
+          pushPaneEdit(activePaneIndex, res.result_data_url, "Transform");
+        }
       } catch (err) {
         console.error("Transform failed:", err);
       } finally {
@@ -1708,7 +1732,6 @@ export default function App() {
     <div className="h-screen w-screen flex flex-col bg-neutral-950 text-neutral-100 overflow-hidden">
       <TitleBar
         activeEntry={activeEntry}
-        engine={engine}
         studioOpen={studioOpen}
         curtainMode={curtainMode}
         isDirty={isPaneDirty(activePane)}

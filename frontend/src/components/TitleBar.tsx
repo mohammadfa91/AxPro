@@ -1,12 +1,11 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Minus, Square, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { EngineStatus, ImageEntry } from "../api/axpro";
+import type { ImageEntry } from "../api/axpro";
 import { isTauriRuntime } from "../api/axpro";
 
 interface TitleBarProps {
   activeEntry: ImageEntry | null;
-  engine: EngineStatus;
   studioOpen: boolean;
   curtainMode: boolean;
   isDirty?: boolean;
@@ -33,7 +32,6 @@ function RestoreWindowIcon({ className }: { className?: string }) {
 
 export function TitleBar({
   activeEntry,
-  engine,
   studioOpen,
   curtainMode,
   isDirty = false,
@@ -122,19 +120,6 @@ export function TitleBar({
         {curtainMode && (
           <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-400/30 text-[9px] font-medium text-indigo-300 uppercase tracking-wider shrink-0">
             Compare
-          </span>
-        )}
-        {!engine.ready && !engine.error && (
-          <span className="text-[10px] text-amber-300/90 shrink-0">
-            Starting Engine...
-          </span>
-        )}
-        {!engine.ready && engine.error && (
-          <span
-            title={engine.error}
-            className="text-[10px] text-neutral-400 shrink-0"
-          >
-            AI Engine Off
           </span>
         )}
         {onOpenUpdateModal && updateAvailable && latestVersion && (

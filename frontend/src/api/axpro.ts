@@ -228,6 +228,17 @@ export interface ExportSaveResult {
 }
 
 export type BackdropMode = "checker-dark" | "checker-light" | "solid-black" | "solid-white";
+
+export const NATIVE_EXPORT_FORMATS: ExportFormatSpec[] = [
+  { id: "png", label: "PNG (Lossless Alpha)", pillow_format: "PNG", default_ext: "png", extensions: ["png"], supports_alpha: true, supports_quality: false, supports_lossless: true, supports_metadata: false },
+  { id: "jpg", label: "JPEG (Compact Photo)", pillow_format: "JPEG", default_ext: "jpg", extensions: ["jpg", "jpeg"], supports_alpha: false, supports_quality: true, supports_lossless: false, supports_metadata: false },
+  { id: "webp", label: "WebP (Lossless Native)", pillow_format: "WEBP", default_ext: "webp", extensions: ["webp"], supports_alpha: true, supports_quality: true, supports_lossless: true, supports_metadata: false },
+  { id: "bmp", label: "BMP Bitmap", pillow_format: "BMP", default_ext: "bmp", extensions: ["bmp"], supports_alpha: false, supports_quality: false, supports_lossless: true, supports_metadata: false },
+  { id: "gif", label: "GIF", pillow_format: "GIF", default_ext: "gif", extensions: ["gif"], supports_alpha: true, supports_quality: false, supports_lossless: true, supports_metadata: false },
+  { id: "tiff", label: "TIFF", pillow_format: "TIFF", default_ext: "tiff", extensions: ["tif", "tiff"], supports_alpha: true, supports_quality: false, supports_lossless: true, supports_metadata: false },
+  { id: "ico", label: "Windows Icon (.ico)", pillow_format: "ICO", default_ext: "ico", extensions: ["ico"], supports_alpha: true, supports_quality: false, supports_lossless: true, supports_metadata: false },
+  { id: "tga", label: "TGA Targa", pillow_format: "TGA", default_ext: "tga", extensions: ["tga"], supports_alpha: true, supports_quality: false, supports_lossless: true, supports_metadata: false },
+];
 export type LayoutMode = "1" | "2h" | "2v" | "4" | "6";
 
 export function isTauriRuntime(): boolean {
@@ -369,7 +380,21 @@ export async function requestExportPreview(
   },
 ): Promise<ExportPreviewResult> {
   const base = engineBaseUrl(engine);
-  if (!base) throw new Error("Python engine is not ready yet");
+  if (!base) {
+    if (!isTauriRuntime()) throw new Error("Desktop runtime or Python engine required for preview");
+    return invoke<ExportPreviewResult>("native_export_preview", {
+      req: {
+        source_path: payload.path ?? null,
+        image_b64: payload.image_b64 ?? null,
+        format: payload.format,
+        quality: payload.quality,
+        lossless: payload.lossless,
+        matte_color: payload.matte_color,
+        resize_mode: payload.resize_mode ?? "none",
+        resize_value: payload.resize_value ?? 0,
+      },
+    });
+  }
   const res = await fetch(`${base}/image/export/preview`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -398,7 +423,22 @@ export async function requestExportSave(
   },
 ): Promise<ExportSaveResult> {
   const base = engineBaseUrl(engine);
-  if (!base) throw new Error("Python engine is not ready yet");
+  if (!base) {
+    if (!isTauriRuntime()) throw new Error("Desktop runtime or Python engine required for export");
+    return invoke<ExportSaveResult>("native_save_image", {
+      req: {
+        source_path: payload.path ?? null,
+        image_b64: payload.image_b64 ?? null,
+        output_path: payload.output_path,
+        format: payload.format,
+        quality: payload.quality,
+        lossless: payload.lossless,
+        matte_color: payload.matte_color,
+        resize_mode: payload.resize_mode ?? "none",
+        resize_value: payload.resize_value ?? 0,
+      },
+    });
+  }
   const res = await fetch(`${base}/image/export/save`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -653,7 +693,25 @@ export async function startBatchJob(
   payload: Record<string, unknown>,
 ): Promise<BatchJobStatus> {
   const base = engineBaseUrl(engine);
-  if (!base) throw new Error("Python engine is not ready");
+  if (!base) {
+    if (!isTauriRuntime()) throw new Error("Desktop runtime or Python engine is not ready");
+    return invoke<BatchJobStatus>("native_start_batch", {
+      req: {
+        paths: (payload.paths as string[]) ?? [],
+        input_dir: (payload.input_dir as string | null) ?? null,
+        recursive: Boolean(payload.recursive ?? false),
+        output_dir: (payload.output_dir as string | null) ?? null,
+        format: String(payload.format ?? "png"),
+        quality: Number(payload.quality ?? 88),
+        lossless: Boolean(payload.lossless ?? false),
+        matte_color: String(payload.matte_color ?? "#ffffff"),
+        resize_mode: String(payload.resize_mode ?? "none"),
+        resize_value: Number(payload.resize_value ?? 0),
+        preset: String(payload.preset ?? "none"),
+        rename_template: String(payload.rename_template ?? "{stem}"),
+      },
+    });
+  }
   const res = await fetch(`${base}/batch/start`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -668,7 +726,23 @@ export async function cancelBatchJob(
   jobId: string,
 ): Promise<BatchJobStatus> {
   const base = engineBaseUrl(engine);
-  if (!base) throw new Error("Python engine is not ready");
+  if (!base) {
+    if (!isTauriRuntime()) throw new Error("Python engine is not ready");
+    await invoke("native_cancel_batch");
+    return {
+      job_id: jobId,
+      status: "cancelling",
+      total: 0,
+      completed: 0,
+      succeeded: 0,
+      failed: 0,
+      progress: 0,
+      output_dir: "",
+      current_file: "",
+      outputs: [],
+      errors: [],
+    };
+  }
   const res = await fetch(`${base}/batch/cancel/${encodeURIComponent(jobId)}`, {
     method: "POST",
   });
@@ -752,4 +826,23 @@ export async function downloadAndLaunchUpdate(
     fileName,
     launchAfter,
   });
+}
+
+export interface EngineInstallProgress {
+  stage: string;
+  percent: number;
+  message: string;
+  error: string | null;
+}
+
+export async function installPythonEngine(): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("One-click engine setup requires the AxPro desktop app.");
+  }
+  return invoke<void>("install_python_engine");
+}
+
+export async function retryStartEngine(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("retry_start_engine");
 }

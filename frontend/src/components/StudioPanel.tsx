@@ -38,6 +38,7 @@ import type {
   ToolParamSchema,
   ToolSchema,
 } from "../api/axpro";
+import { listen } from "@tauri-apps/api/event";
 import {
   cancelAIModelDownload,
   cancelAIRuntimeInstall,
@@ -47,16 +48,19 @@ import {
   formatAIModelLabel,
   formatBytes,
   installAIRuntime,
+  installPythonEngine,
   isTauriRuntime,
   pauseAIModelDownload,
   pauseAIRuntimeInstall,
   pickFolder,
   reloadTools,
   requestAIAutoName,
+  resolveImageSrc,
+  retryStartEngine,
   runEngineTool,
   unloadAIModels,
 } from "../api/axpro";
-import type { AIDownloadInfo } from "../api/axpro";
+import type { AIDownloadInfo, EngineInstallProgress } from "../api/axpro";
 import {
   addBlankLayer,
   commitFloatingSelection,
@@ -67,6 +71,7 @@ import {
   moveLayerOrder,
   updateLayerProps,
 } from "../editor/composite";
+import { NATIVE_BUILTIN_TOOLS, runNativeStudioTool } from "../editor/nativeOps";
 import type { EditSession } from "../editor/types";
 import { AdjustmentsPanel } from "./AdjustmentsPanel";
 import { GeminiKeyBox } from "./GeminiKeyBox";
@@ -180,16 +185,53 @@ export function StudioPanel({
   const [lastResult, setLastResult] = useState<RunToolResponse | null>(null);
   const [tipTool, setTipTool] = useState<ToolSchema | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [installingEngine, setInstallingEngine] = useState(false);
+  const [engineInstallProg, setEngineInstallProg] = useState<EngineInstallProgress | null>(null);
 
   useEffect(() => {
-    if (tools.length > 0 && !tools.some((t) => t.id === selectedToolId)) {
-      setSelectedToolId(tools[0].id);
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    listen<EngineInstallProgress>("axpro://engine-install-progress", (ev) => {
+      if (!active) return;
+      setEngineInstallProg(ev.payload);
+      if (ev.payload.stage === "error") {
+        setInstallingEngine(false);
+        if (ev.payload.error) setError(ev.payload.error);
+      }
+    })
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (engine.ready) {
+      setInstallingEngine(false);
+      setEngineInstallProg(null);
     }
-  }, [tools, selectedToolId]);
+  }, [engine.ready]);
+
+  const effectiveTools = useMemo(
+    () => (engine.ready && tools.length > 0 ? tools : NATIVE_BUILTIN_TOOLS),
+    [engine.ready, tools],
+  );
+
+  useEffect(() => {
+    if (effectiveTools.length > 0 && !effectiveTools.some((t) => t.id === selectedToolId)) {
+      setSelectedToolId(effectiveTools[0].id);
+    }
+  }, [effectiveTools, selectedToolId]);
 
   const activeTool = useMemo(
-    () => tools.find((t) => t.id === selectedToolId) ?? tools[0] ?? null,
-    [tools, selectedToolId],
+    () => effectiveTools.find((t) => t.id === selectedToolId) ?? effectiveTools[0] ?? null,
+    [effectiveTools, selectedToolId],
   );
 
   const currentParams = useMemo(() => {
@@ -233,25 +275,39 @@ export function StudioPanel({
   };
 
   const handleExecuteTool = async (preview: boolean) => {
-    if (!activeTool || !activeEntry || !engine.ready) return;
+    if (!activeTool || !activeEntry) return;
     setRunningTool(true);
     setError(null);
     const outFmt = String(currentParams.output_format ?? "png");
     const outQual = Number(currentParams.output_quality ?? 92);
     try {
-      const src = await entryToImageB64IfNeeded(activeEntry, engine);
-      const res = await runEngineTool(engine, {
-        tool_id: activeTool.id,
-        path: activeEntry.originPath ?? src.path,
-        image_b64: src.image_b64,
-        params:
-          activeTool.id === "separate_items"
-            ? { ...currentParams, custom_names: customNames }
-            : activeTool.id === "ai_autoname" && aiStatus?.gemini_model
-              ? { ...currentParams, gemini_model: aiStatus.gemini_model }
-              : currentParams,
-        preview,
-      });
+      let res: RunToolResponse;
+      if (engine.ready) {
+        const src = await entryToImageB64IfNeeded(activeEntry, engine);
+        res = await runEngineTool(engine, {
+          tool_id: activeTool.id,
+          path: activeEntry.originPath ?? src.path,
+          image_b64: src.image_b64,
+          params:
+            activeTool.id === "separate_items"
+              ? { ...currentParams, custom_names: customNames }
+              : activeTool.id === "ai_autoname" && aiStatus?.gemini_model
+                ? { ...currentParams, gemini_model: aiStatus.gemini_model }
+                : currentParams,
+          preview,
+        });
+      } else {
+        const imgSrc = resolveImageSrc(activeEntry, engine);
+        if (!imgSrc) {
+          throw new Error("This image format requires the optional Python engine to decode.");
+        }
+        res = await runNativeStudioTool(
+          activeTool.id,
+          imgSrc,
+          undefined,
+          currentParams as Record<string, string | number | boolean>,
+        );
+      }
       setLastResult(res);
       if (preview) {
         onPreviewResult(res, outFmt, outQual);
@@ -481,7 +537,8 @@ export function StudioPanel({
   };
 
   const pluginErrorEntries = Object.entries(pluginErrors);
-  const disabled = !activeEntry || !engine.ready || busy || runningTool;
+  const canTransformOffline = Boolean(activeEntry && !busy && !runningTool && (engine.ready || activeEntry.browser_native || activeEntry.objectUrl));
+  const disabled = !activeEntry || busy || runningTool;
 
   return (
     <aside className="w-80 shrink-0 border-l border-neutral-800 bg-neutral-900/95 flex flex-col overflow-hidden">
@@ -534,7 +591,7 @@ export function StudioPanel({
         <div className="grid grid-cols-5 gap-1">
           <button
             onClick={() => onTransform({ rotate_deg: -90 })}
-            disabled={disabled}
+            disabled={!canTransformOffline}
             title="Rotate 90° CCW"
             className="py-1.5 rounded-md bg-neutral-950/70 hover:bg-neutral-800 border border-neutral-800 disabled:opacity-40 flex items-center justify-center text-neutral-300 cursor-pointer"
           >
@@ -542,7 +599,7 @@ export function StudioPanel({
           </button>
           <button
             onClick={() => onTransform({ rotate_deg: 90 })}
-            disabled={disabled}
+            disabled={!canTransformOffline}
             title="Rotate 90° CW"
             className="py-1.5 rounded-md bg-neutral-950/70 hover:bg-neutral-800 border border-neutral-800 disabled:opacity-40 flex items-center justify-center text-neutral-300 cursor-pointer"
           >
@@ -550,7 +607,7 @@ export function StudioPanel({
           </button>
           <button
             onClick={() => onTransform({ flip: "h" })}
-            disabled={disabled}
+            disabled={!canTransformOffline}
             title="Flip Horizontal"
             className="py-1.5 rounded-md bg-neutral-950/70 hover:bg-neutral-800 border border-neutral-800 disabled:opacity-40 flex items-center justify-center text-neutral-300 cursor-pointer"
           >
@@ -558,7 +615,7 @@ export function StudioPanel({
           </button>
           <button
             onClick={() => onTransform({ flip: "v" })}
-            disabled={disabled}
+            disabled={!canTransformOffline}
             title="Flip Vertical"
             className="py-1.5 rounded-md bg-neutral-950/70 hover:bg-neutral-800 border border-neutral-800 disabled:opacity-40 flex items-center justify-center text-neutral-300 cursor-pointer"
           >
@@ -566,7 +623,7 @@ export function StudioPanel({
           </button>
           <button
             onClick={onToggleCrop}
-            disabled={!activeEntry || !naturalSize || !engine.ready || busy}
+            disabled={!activeEntry || !naturalSize || busy}
             title="Interactive Crop"
             className={`py-1.5 rounded-md border flex items-center justify-center cursor-pointer disabled:opacity-40 ${
               cropActive
@@ -801,7 +858,7 @@ export function StudioPanel({
       <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3">
         <div className="flex items-center justify-between">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
-            Tools & Plugins ({tools.length})
+            Tools & Plugins ({effectiveTools.length})
           </span>
           <button
             onClick={() => void handleReloadPlugins()}
@@ -814,9 +871,70 @@ export function StudioPanel({
           </button>
         </div>
 
+        {/* One-Click Portable Python AI & Plugin Runtime Card when Python isn't active */}
+        {!engine.ready && (
+          <div className="rounded-xl border border-indigo-500/35 bg-indigo-950/25 p-2.5 space-y-2 text-[11px]">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold text-indigo-200">
+                <Cpu className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                <span>Optional AI &amp; Plugin Engine</span>
+              </div>
+              {isTauriRuntime() && !installingEngine && (
+                <button
+                  type="button"
+                  onClick={() => void retryStartEngine()}
+                  title="Retry launching engine if already installed"
+                  className="text-[10px] text-neutral-400 hover:text-neutral-200 cursor-pointer"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
+            <p className="text-[10px] text-neutral-400 leading-relaxed">
+              Built-in editing, BG Remove, Sprite Slicer, Trim/Pad &amp; Batch Export run locally right now. Install the standalone Python 3.11 runtime once to unlock <strong>AI ONNX Cutout</strong>, <strong>AI Upscale</strong>, <strong>HEIC/JXL</strong> &amp; custom <code>.py</code> plugins.
+            </p>
+            {installingEngine || engineInstallProg ? (
+              <div className="space-y-1.5">
+                <div className="flex justify-between text-[10px] text-sky-300">
+                  <span className="truncate">{engineInstallProg?.message || "Setting up..."}</span>
+                  <span className="font-mono shrink-0">
+                    {Math.round(engineInstallProg?.percent ?? 0)}%
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-neutral-900 overflow-hidden">
+                  <div
+                    className="h-full bg-indigo-400 transition-all duration-200"
+                    style={{ width: `${Math.round(engineInstallProg?.percent ?? 10)}%` }}
+                  />
+                </div>
+              </div>
+            ) : (
+              isTauriRuntime() && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setInstallingEngine(true);
+                    setError(null);
+                    try {
+                      await installPythonEngine();
+                    } catch (err) {
+                      setInstallingEngine(false);
+                      setError(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  className="w-full py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-neutral-950 font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Install Portable Python Engine</span>
+                </button>
+              )
+            )}
+          </div>
+        )}
+
         {/* Tool Selector */}
         <div className="space-y-1">
-          {tools.map((tool) => {
+          {effectiveTools.map((tool) => {
             const selected = tool.id === activeTool?.id;
             return (
               <div

@@ -1,11 +1,16 @@
+mod engine_setup;
+mod native_images;
+mod window_state;
+
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
-use tauri::{Emitter, Manager, RunEvent, State};
+use tauri::{Emitter, RunEvent, State};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -74,6 +79,12 @@ struct EngineRuntime {
 
 #[derive(Clone)]
 struct EngineState(Arc<Mutex<EngineRuntime>>);
+
+#[derive(Clone)]
+struct EngineInstallLock(Arc<AtomicBool>);
+
+#[derive(Clone)]
+struct BatchCancelState(Arc<Mutex<Arc<AtomicBool>>>);
 
 fn ext_lower(path: &Path) -> String {
     path.extension()
@@ -365,70 +376,21 @@ fn get_engine_status(state: State<'_, EngineState>) -> EngineStatus {
         })
 }
 
-fn find_engine_paths(app: &tauri::AppHandle) -> Option<(PathBuf, PathBuf)> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd.clone());
-        if let Some(parent) = cwd.parent() {
-            roots.push(parent.to_path_buf());
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            roots.push(exe_dir.to_path_buf());
-        }
-    }
-    if let Ok(res_dir) = app.path().resource_dir() {
-        roots.push(res_dir);
-    }
-
-    let mut local_venv_py: Option<PathBuf> = None;
-    #[cfg(windows)]
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        let candidate = PathBuf::from(local_app)
-            .join("AxPro")
-            .join("engine")
-            .join(".venv")
-            .join("Scripts")
-            .join("python.exe");
-        if candidate.is_file() {
-            local_venv_py = Some(candidate);
-        }
-    }
-
-    for root in roots {
-        let script = root.join("engine").join("main.py");
-        if script.is_file() {
-            let venv_py = root
-                .join("engine")
-                .join(".venv")
-                .join("Scripts")
-                .join("python.exe");
-            let python_bin = if venv_py.is_file() {
-                venv_py
-            } else if let Some(ref user_venv) = local_venv_py {
-                user_venv.clone()
-            } else {
-                PathBuf::from("python")
-            };
-            return Some((python_bin, script));
-        }
-    }
-    None
-}
-
 fn spawn_python_engine(app: tauri::AppHandle, state: EngineState) {
     std::thread::spawn(move || {
-        let Some((python_bin, script_path)) = find_engine_paths(&app) else {
-            if let Ok(mut guard) = state.0.lock() {
-                guard.status = EngineStatus {
-                    ready: false,
-                    port: None,
-                    error: Some("Could not locate engine/main.py".to_string()),
-                };
-                let _ = app.emit("axpro://engine-status", guard.status.clone());
+        let (python_bin, script_path) = match engine_setup::find_engine_paths(&app) {
+            Ok(paths) => paths,
+            Err(reason) => {
+                if let Ok(mut guard) = state.0.lock() {
+                    guard.status = EngineStatus {
+                        ready: false,
+                        port: None,
+                        error: Some(reason),
+                    };
+                    let _ = app.emit("axpro://engine-status", guard.status.clone());
+                }
+                return;
             }
-            return;
         };
 
         fn report_engine_error(app: &tauri::AppHandle, state: &EngineState, error: String) {
@@ -810,6 +772,88 @@ async fn download_and_launch_update(
     Ok(saved)
 }
 
+#[tauri::command]
+async fn install_python_engine(
+    app: tauri::AppHandle,
+    state: State<'_, EngineState>,
+    install_lock: State<'_, EngineInstallLock>,
+) -> Result<(), String> {
+    if install_lock.0.swap(true, AtomicOrdering::SeqCst) {
+        return Err("Python engine installation is already in progress.".to_string());
+    }
+    let res = engine_setup::install_isolated_python_engine(app.clone()).await;
+    install_lock.0.store(false, AtomicOrdering::SeqCst);
+    res?;
+
+    let engine_state = (*state).clone();
+    shutdown_python_engine(&engine_state);
+    if let Ok(mut guard) = engine_state.0.lock() {
+        guard.status = EngineStatus {
+            ready: false,
+            port: None,
+            error: None,
+        };
+        let _ = app.emit("axpro://engine-status", guard.status.clone());
+    }
+    spawn_python_engine(app, engine_state);
+    Ok(())
+}
+
+#[tauri::command]
+fn retry_start_engine(app: tauri::AppHandle, state: State<'_, EngineState>) {
+    let engine_state = (*state).clone();
+    shutdown_python_engine(&engine_state);
+    if let Ok(mut guard) = engine_state.0.lock() {
+        guard.status = EngineStatus {
+            ready: false,
+            port: None,
+            error: None,
+        };
+        let _ = app.emit("axpro://engine-status", guard.status.clone());
+    }
+    spawn_python_engine(app, engine_state);
+}
+
+#[tauri::command]
+async fn native_export_preview(
+    req: native_images::NativePreviewRequest,
+) -> Result<native_images::NativeExportPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || native_images::run_native_export_preview(req))
+        .await
+        .map_err(|e| format!("Preview task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn native_save_image(
+    req: native_images::NativeSaveRequest,
+) -> Result<native_images::NativeExportSaveResult, String> {
+    tauri::async_runtime::spawn_blocking(move || native_images::run_native_save_image(req))
+        .await
+        .map_err(|e| format!("Save task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn native_start_batch(
+    app: tauri::AppHandle,
+    req: native_images::NativeBatchRequest,
+    cancel_state: State<'_, BatchCancelState>,
+) -> Result<native_images::NativeBatchStatus, String> {
+    let flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = cancel_state.0.lock() {
+        *guard = flag.clone();
+    }
+    tauri::async_runtime::spawn_blocking(move || native_images::run_native_batch(&app, req, &flag))
+        .await
+        .map_err(|e| format!("Batch task failed: {e}"))?
+}
+
+#[tauri::command]
+fn native_cancel_batch(cancel_state: State<'_, BatchCancelState>) {
+    if let Ok(guard) = cancel_state.0.lock() {
+        guard.store(true, AtomicOrdering::Relaxed);
+    }
+}
+
 pub fn run() {
     let engine_state = EngineState(Arc::new(Mutex::new(EngineRuntime {
         status: EngineStatus {
@@ -819,10 +863,16 @@ pub fn run() {
         },
         child: None,
     })));
+    let install_lock = EngineInstallLock(Arc::new(AtomicBool::new(false)));
+    let batch_cancel = BatchCancelState(Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))));
+    let win_tracker = window_state::WindowStateTracker::new();
+    let setup_win_tracker = win_tracker.clone();
 
     let setup_state = engine_state.clone();
     let app = tauri::Builder::default()
         .manage(engine_state.clone())
+        .manage(install_lock)
+        .manage(batch_cancel)
         .invoke_handler(tauri::generate_handler![
             get_launch_target,
             open_path,
@@ -835,9 +885,16 @@ pub fn run() {
             get_engine_status,
             get_app_version,
             check_for_updates,
-            download_and_launch_update
+            download_and_launch_update,
+            install_python_engine,
+            retry_start_engine,
+            native_export_preview,
+            native_save_image,
+            native_start_batch,
+            native_cancel_batch
         ])
         .setup(move |app| {
+            setup_win_tracker.restore_and_attach(app.handle());
             spawn_python_engine(app.handle().clone(), setup_state);
             Ok(())
         })
@@ -846,6 +903,7 @@ pub fn run() {
 
     app.run(move |_app_handle, event| {
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+            win_tracker.flush();
             shutdown_python_engine(&engine_state);
         }
     });

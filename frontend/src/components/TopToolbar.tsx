@@ -346,10 +346,10 @@ export function TopToolbar({
         <div
           title={
             engine.ready
-              ? `Python engine ready on port ${engine.port}`
+              ? `Python AI & Plugin engine ready on port ${engine.port}`
               : engine.error
-                ? `Engine error: ${engine.error}`
-                : "Starting Python engine in background..."
+                ? `Running in Local Native Mode (${engine.error})`
+                : "Checking optional Python engine..."
           }
           className="flex items-center gap-1.5 px-2 py-1 rounded-md bg-neutral-950/60 border border-neutral-800 text-[11px] text-neutral-400"
         >
@@ -358,12 +358,12 @@ export function TopToolbar({
               engine.ready
                 ? "bg-emerald-400"
                 : engine.error
-                  ? "bg-rose-400"
+                  ? "bg-neutral-500"
                   : "bg-amber-400 animate-pulse"
             }`}
           />
           <span className="hidden 2xl:inline">
-            {engine.ready ? "Engine" : engine.error ? "Offline" : "Warming"}
+            {engine.ready ? "Engine" : engine.error ? "Local" : "Init"}
           </span>
         </div>
 

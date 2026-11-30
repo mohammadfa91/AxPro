@@ -45,12 +45,6 @@
   !insertmacro _AxProRegExt ".svg" "AxPro Image"
   !insertmacro _AxProRegExt ".tga" "AxPro Image"
 
-  ; Bootstrap isolated user Python engine runtime if not yet present
-  IfFileExists "$LOCALAPPDATA\AxPro\engine\.venv\Scripts\python.exe" _axpro_venv_ready
-    DetailPrint "Setting up AxPro Python engine runtime..."
-    nsExec::ExecToLog 'powershell -NoProfile -WindowStyle Hidden -Command "python -m venv \"$env:LOCALAPPDATA\AxPro\engine\.venv\"; & \"$env:LOCALAPPDATA\AxPro\engine\.venv\Scripts\python.exe\" -m pip install -r \"$INSTDIR\engine\requirements.txt\""'
-  _axpro_venv_ready:
-
   ; Refresh Windows Explorer icon cache cleanly
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 
