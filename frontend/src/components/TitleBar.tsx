@@ -10,6 +10,10 @@ interface TitleBarProps {
   studioOpen: boolean;
   curtainMode: boolean;
   isDirty?: boolean;
+  appVersion?: string;
+  updateAvailable?: boolean;
+  latestVersion?: string;
+  onOpenUpdateModal?: () => void;
 }
 
 function RestoreWindowIcon({ className }: { className?: string }) {
@@ -33,6 +37,10 @@ export function TitleBar({
   studioOpen,
   curtainMode,
   isDirty = false,
+  appVersion,
+  updateAvailable = false,
+  latestVersion,
+  onOpenUpdateModal,
 }: TitleBarProps) {
   const inTauri = isTauriRuntime();
   const [maximized, setMaximized] = useState(false);
@@ -128,6 +136,26 @@ export function TitleBar({
           >
             AI Engine Off
           </span>
+        )}
+        {onOpenUpdateModal && updateAvailable && latestVersion && (
+          <button
+            type="button"
+            onClick={onOpenUpdateModal}
+            title={`AxPro v${latestVersion} available — click to download & install`}
+            className="pointer-events-auto px-2 py-0.5 rounded-full bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/50 text-[10px] font-medium text-sky-300 cursor-pointer shrink-0 transition-colors"
+          >
+            Update v{latestVersion}
+          </button>
+        )}
+        {onOpenUpdateModal && !updateAvailable && appVersion && (
+          <button
+            type="button"
+            onClick={onOpenUpdateModal}
+            title="Check for AxPro updates"
+            className="pointer-events-auto text-[10px] font-mono text-neutral-500 hover:text-neutral-300 cursor-pointer shrink-0"
+          >
+            v{appVersion}
+          </button>
         )}
       </div>
 

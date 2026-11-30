@@ -16,8 +16,10 @@ import type {
   OverlayBox,
   SeparatedItemMeta,
   ToolSchema,
+  UpdateCheckResult,
 } from "./api/axpro";
 import {
+  checkForUpdates,
   dataUrlByteSize,
   engineBaseUrl,
   entryToImageB64IfNeeded,
@@ -25,6 +27,7 @@ import {
   fetchExportFormats,
   fetchImageInfo,
   fetchTools,
+  getAppVersion,
   getEngineStatus,
   getLaunchTarget,
   inspectDroppedPaths,
@@ -51,6 +54,7 @@ import { StudioPanel } from "./components/StudioPanel";
 import { TitleBar } from "./components/TitleBar";
 import { TopToolbar } from "./components/TopToolbar";
 import { UnsavedChangesModal } from "./components/UnsavedChangesModal";
+import { UpdateModal } from "./components/UpdateModal";
 import type { CropSelection, ViewportTransform } from "./components/ViewerPane";
 import { ViewerPane } from "./components/ViewerPane";
 import {
@@ -100,6 +104,15 @@ const DEFAULT_EDIT_TOOL_SETTINGS: EditToolSettings = {
   opacity: 100,
   tolerance: 28,
   antialiased: true,
+  shapeTemplate: "rect",
+  shapeMode: "both",
+  shapeStrokeWidth: 4,
+  textFontFamily: "Segoe UI",
+  textFontSize: 48,
+  textBold: false,
+  textItalic: false,
+  textAlign: "left",
+  textStrokeWidth: 0,
 };
 
 const EDIT_TOOL_SHORTCUTS: Record<string, EditToolId> = {
@@ -113,6 +126,8 @@ const EDIT_TOOL_SHORTCUTS: Record<string, EditToolId> = {
   n: "eraser",
   g: "bucket",
   i: "eyedropper",
+  o: "shape",
+  t: "text",
 };
 
 function makeEmptyPane(): PaneState {
@@ -253,6 +268,11 @@ export default function App() {
   const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [activeBatchJob, setActiveBatchJob] = useState<BatchJobStatus | null>(null);
   const [helpModalOpen, setHelpModalOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [appVersion, setAppVersion] = useState("0.1.1");
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
   const [inspectIdx, setInspectIdx] = useState<number | null>(null);
   const [inspectFormat, setInspectFormat] = useState("png");
   const [inspectQuality, setInspectQuality] = useState(92);
@@ -593,6 +613,33 @@ export default function App() {
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, []);
+
+  const handleCheckUpdates = useCallback(async (silent = false) => {
+    setCheckingUpdates(true);
+    if (!silent) setUpdateError(null);
+    try {
+      const info = await checkForUpdates();
+      setUpdateInfo(info);
+      setAppVersion(info.current_version);
+      setUpdateError(null);
+    } catch (err) {
+      if (!silent) {
+        setUpdateError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setCheckingUpdates(false);
+    }
+  }, []);
+
+  // Sync installed version and run a non-blocking update check shortly after startup
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    getAppVersion().then(setAppVersion).catch(() => {});
+    const timer = window.setTimeout(() => {
+      void handleCheckUpdates(true);
+    }, 3500);
+    return () => window.clearTimeout(timer);
+  }, [handleCheckUpdates]);
 
   // Fetch supported export formats, tools, and subscribe to plugin hot-reload events
   useEffect(() => {
@@ -1122,6 +1169,10 @@ export default function App() {
         if (e.key === "Escape") setHelpModalOpen(false);
         return;
       }
+      if (updateModalOpen) {
+        if (e.key === "Escape") setUpdateModalOpen(false);
+        return;
+      }
       if (newModalOpen) {
         if (e.key === "Escape") setNewModalOpen(false);
         return;
@@ -1438,6 +1489,7 @@ export default function App() {
     inspectIdx,
     batchModalOpen,
     helpModalOpen,
+    updateModalOpen,
     newModalOpen,
     pendingUnsaved,
     saveModalOpen,
@@ -1645,6 +1697,13 @@ export default function App() {
         studioOpen={studioOpen}
         curtainMode={curtainMode}
         isDirty={isPaneDirty(activePane)}
+        appVersion={appVersion}
+        updateAvailable={Boolean(updateInfo?.update_available)}
+        latestVersion={updateInfo?.latest_version}
+        onOpenUpdateModal={() => {
+          setUpdateModalOpen(true);
+          if (!updateInfo) void handleCheckUpdates(false);
+        }}
       />
       <TopToolbar
         activeEntry={activeEntry}
@@ -2176,8 +2235,26 @@ export default function App() {
         aiStatus={aiStatus}
         pluginsDir={pluginsDir}
         pluginErrors={pluginErrors}
+        appVersion={appVersion}
+        updateAvailable={Boolean(updateInfo?.update_available)}
+        latestVersion={updateInfo?.latest_version}
+        onCheckUpdates={() => {
+          setHelpModalOpen(false);
+          setUpdateModalOpen(true);
+          void handleCheckUpdates(false);
+        }}
         onAIStatusUpdated={(next) => setAiStatus(next)}
         onClose={() => setHelpModalOpen(false)}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        appVersion={appVersion}
+        updateInfo={updateInfo}
+        checking={checkingUpdates}
+        checkError={updateError}
+        onCheckNow={() => handleCheckUpdates(false)}
+        onClose={() => setUpdateModalOpen(false)}
       />
     </div>
   );

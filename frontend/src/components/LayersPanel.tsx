@@ -208,8 +208,18 @@ export function LayersPanel({
                     className="w-full rounded bg-neutral-900 border border-sky-500 px-1.5 py-0.5 text-[11px] text-neutral-100 focus:outline-none"
                   />
                 ) : (
-                  <div className="text-[11px] font-medium truncate" title="Double-click to rename">
-                    {layer.name}
+                  <div className="flex items-center gap-1 min-w-0">
+                    {layer.textMeta && (
+                      <span
+                        title="Editable Text Layer (select Text tool T and click text to edit)"
+                        className="px-1 rounded bg-sky-500/20 border border-sky-400/40 text-[9px] font-bold text-sky-300 shrink-0"
+                      >
+                        T
+                      </span>
+                    )}
+                    <span className="text-[11px] font-medium truncate" title="Double-click to rename">
+                      {layer.name}
+                    </span>
                   </div>
                 )}
                 <div className="text-[9px] text-neutral-500 font-mono">

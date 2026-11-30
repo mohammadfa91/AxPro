@@ -8,7 +8,9 @@ import type {
   FloatingSelectionState,
   LayerMetaSnapshot,
   SelectionRect,
+  TextLayerMeta,
 } from "./types";
+import { buildTextLayerName, renderTextLayerCanvas } from "./textLayer";
 
 const MAX_UNDO_OPS = 30;
 
@@ -171,6 +173,7 @@ function snapshotLayers(layers: EditLayer[]): LayerMetaSnapshot[] {
     opacity: l.opacity,
     blendMode: l.blendMode,
     canvas: cloneLayerCanvas(l.canvas),
+    textMeta: l.textMeta ? { ...l.textMeta } : undefined,
   }));
 }
 
@@ -182,6 +185,7 @@ function restoreFromSnapshot(snaps: LayerMetaSnapshot[]): EditLayer[] {
     opacity: s.opacity,
     blendMode: s.blendMode,
     canvas: cloneLayerCanvas(s.canvas),
+    textMeta: s.textMeta ? { ...s.textMeta } : undefined,
   }));
 }
 
@@ -242,6 +246,57 @@ export function addBlankLayer(session: EditSession, name?: string): EditSession 
   return commitLayerChange(session, next, id, "Add Layer");
 }
 
+/** Mounts any rendered bitmap onto the active layer as a non-destructive floating transform. */
+export function mountFloatingBitmap(
+  srcSession: EditSession,
+  bitmap: HTMLCanvasElement,
+  dx: number,
+  dy: number,
+  label: string,
+): EditSession {
+  const session = srcSession.floating ? commitFloatingSelection(srcSession, true) : srcSession;
+  const activeLayer =
+    session.layers.find((l) => l.id === session.activeLayerId) ?? session.layers[0];
+  if (!activeLayer) return session;
+
+  const dw = Math.max(1, bitmap.width);
+  const dh = Math.max(1, bitmap.height);
+  const beforeCanvas = cloneLayerCanvas(activeLayer.canvas);
+  const baseCanvas = cloneLayerCanvas(activeLayer.canvas);
+
+  const floating: FloatingSelectionState = {
+    layerId: activeLayer.id,
+    beforeCanvas,
+    baseCanvas,
+    bitmap,
+    origBounds: { x: dx, y: dy, w: dw, h: dh },
+    centerX: dx + dw / 2,
+    centerY: dy + dh / 2,
+    width: dw,
+    height: dh,
+    rotationRad: 0,
+    pivotOffsetX: 0,
+    pivotOffsetY: 0,
+    label,
+  };
+  renderFloatingToCanvas(activeLayer.canvas, floating);
+
+  return {
+    ...session,
+    layers: session.layers.map((l) =>
+      l.id === activeLayer.id && l.textMeta ? { ...l, textMeta: undefined } : l,
+    ),
+    selection: {
+      width: session.width,
+      height: session.height,
+      bounds: { x: dx, y: dy, w: dw, h: dh },
+    },
+    floating,
+    dirty: true,
+    revision: session.revision + 1,
+  };
+}
+
 export async function createPastedFloatingSession(
   srcSession: EditSession,
   src: string,
@@ -249,10 +304,6 @@ export async function createPastedFloatingSession(
   targetPlacement?: { x: number; y: number; expectedW: number; expectedH: number } | null,
 ): Promise<EditSession> {
   const session = srcSession.floating ? commitFloatingSelection(srcSession, true) : srcSession;
-  const activeLayer =
-    session.layers.find((l) => l.id === session.activeLayerId) ?? session.layers[0];
-  if (!activeLayer) return session;
-
   const img = await loadImageElement(src);
   const iw = Math.max(1, img.naturalWidth || img.width);
   const ih = Math.max(1, img.naturalHeight || img.height);
@@ -279,38 +330,54 @@ export async function createPastedFloatingSession(
   if (bmCtx) {
     bmCtx.drawImage(img, 0, 0, dw, dh);
   }
+  return mountFloatingBitmap(session, bitmap, dx, dy, `Paste ${name}`);
+}
 
-  const beforeCanvas = cloneLayerCanvas(activeLayer.canvas);
-  const baseCanvas = cloneLayerCanvas(activeLayer.canvas);
+/** Creates a dedicated editable Text Layer or updates an existing Text Layer in place. */
+export function upsertTextLayer(
+  srcSession: EditSession,
+  existingLayerId: string | null,
+  meta: TextLayerMeta,
+): EditSession {
+  const session = srcSession.floating ? commitFloatingSelection(srcSession, true) : srcSession;
+  const existingIdx = existingLayerId
+    ? session.layers.findIndex((l) => l.id === existingLayerId)
+    : -1;
 
-  const floating: FloatingSelectionState = {
-    layerId: activeLayer.id,
-    beforeCanvas,
-    baseCanvas,
-    bitmap,
-    origBounds: { x: dx, y: dy, w: dw, h: dh },
-    centerX: dx + dw / 2,
-    centerY: dy + dh / 2,
-    width: dw,
-    height: dh,
-    rotationRad: 0,
-    pivotOffsetX: 0,
-    pivotOffsetY: 0,
-    label: `Paste ${name}`,
+  if (existingIdx >= 0) {
+    const oldLayer = session.layers[existingIdx];
+    const nextCanvas = createLayerCanvas(session.width, session.height);
+    renderTextLayerCanvas(nextCanvas, meta);
+    const updated: EditLayer = {
+      ...oldLayer,
+      name: oldLayer.textMeta ? buildTextLayerName(meta.text) : oldLayer.name,
+      canvas: nextCanvas,
+      textMeta: { ...meta },
+    };
+    const nextLayers = session.layers.map((l, idx) => (idx === existingIdx ? updated : l));
+    return commitLayerChange(session, nextLayers, updated.id, "Edit Text Layer");
+  }
+
+  const id = nextLayerId();
+  const canvas = createLayerCanvas(session.width, session.height);
+  renderTextLayerCanvas(canvas, meta);
+  const newLayer: EditLayer = {
+    id,
+    name: buildTextLayerName(meta.text),
+    visible: true,
+    opacity: 100,
+    blendMode: "normal",
+    canvas,
+    textMeta: { ...meta },
   };
-  renderFloatingToCanvas(activeLayer.canvas, floating);
-
-  return {
-    ...session,
-    selection: {
-      width: session.width,
-      height: session.height,
-      bounds: { x: dx, y: dy, w: dw, h: dh },
-    },
-    floating,
-    dirty: true,
-    revision: session.revision + 1,
-  };
+  const activeIdx = session.layers.findIndex((l) => l.id === session.activeLayerId);
+  const insertAt = activeIdx >= 0 ? activeIdx + 1 : session.layers.length;
+  const nextLayers = [
+    ...session.layers.slice(0, insertAt),
+    newLayer,
+    ...session.layers.slice(insertAt),
+  ];
+  return commitLayerChange(session, nextLayers, id, "Add Text Layer");
 }
 
 export function renderFloatingToCanvas(
@@ -586,6 +653,7 @@ export function duplicateLayer(session: EditSession, layerId: string): EditSessi
     opacity: src.opacity,
     blendMode: src.blendMode,
     canvas: cloneLayerCanvas(src.canvas),
+    textMeta: src.textMeta ? { ...src.textMeta } : undefined,
   };
   const next = [...session.layers.slice(0, idx + 1), copy, ...session.layers.slice(idx + 1)];
   return commitLayerChange(session, next, copyId, "Duplicate Layer");
@@ -632,6 +700,7 @@ export function mergeLayerDown(session: EditSession, layerId: string): EditSessi
     opacity: 100,
     blendMode: "normal",
     canvas: mergedCanvas,
+    textMeta: undefined,
   };
   const next = [
     ...session.layers.slice(0, idx - 1),
@@ -679,6 +748,9 @@ export function commitLayerPatch(
   after: ImageData,
   label: string,
 ): EditSession {
+  const cleanedLayers = session.layers.some((l) => l.id === layerId && l.textMeta)
+    ? session.layers.map((l) => (l.id === layerId ? { ...l, textMeta: undefined } : l))
+    : session.layers;
   const op: EditHistoryOp = {
     kind: "patch",
     layerId,
@@ -690,7 +762,7 @@ export function commitLayerPatch(
     after,
     label,
   };
-  return pushOp(session, op);
+  return pushOp({ ...session, layers: cleanedLayers }, op);
 }
 
 export function clearSelectionPixels(session: EditSession): EditSession {

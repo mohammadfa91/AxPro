@@ -10,6 +10,10 @@ interface DiagnosticsModalProps {
   aiStatus: AIStatusResponse | null;
   pluginsDir: string;
   pluginErrors: Record<string, string>;
+  appVersion?: string;
+  updateAvailable?: boolean;
+  latestVersion?: string;
+  onCheckUpdates?: () => void;
   onAIStatusUpdated?: (next: AIStatusResponse) => void;
   onClose: () => void;
 }
@@ -22,6 +26,7 @@ const SHORTCUTS: [string, string][] = [
   ["B", "Before / After Curtain Compare (Pane A vs B)"],
   ["C", "Cycle backdrop (Dark/Light Checker, Black, White)"],
   ["E", "Toggle Edit / Studio Mode"],
+  ["O / T", "Shapes tool / Text Layer tool (Edit Mode)"],
   ["Ctrl+O", "Open single or multiple images (side by side)"],
   ["Ctrl+Shift+O", "Open folder"],
   ["Ctrl+S / Ctrl+Shift+S", "Save / Save As & Convert Format"],
@@ -37,6 +42,10 @@ export function DiagnosticsModal({
   aiStatus,
   pluginsDir,
   pluginErrors,
+  appVersion,
+  updateAvailable = false,
+  latestVersion,
+  onCheckUpdates,
   onAIStatusUpdated,
   onClose,
 }: DiagnosticsModalProps) {
@@ -104,6 +113,27 @@ export function DiagnosticsModal({
                 <span>Engine Diagnostics</span>
               </div>
               <div className="space-y-1.5 text-[11px]">
+                <div className="flex justify-between items-center">
+                  <span className="text-neutral-400">AxPro App Version</span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-neutral-200">v{appVersion ?? "0.1.1"}</span>
+                    {onCheckUpdates && (
+                      <button
+                        type="button"
+                        onClick={onCheckUpdates}
+                        className={`px-2 py-0.5 rounded text-[10px] font-medium cursor-pointer ${
+                          updateAvailable && latestVersion
+                            ? "bg-sky-500 hover:bg-sky-400 text-neutral-950"
+                            : "bg-neutral-800 hover:bg-neutral-700 text-neutral-200"
+                        }`}
+                      >
+                        {updateAvailable && latestVersion
+                          ? `Update v${latestVersion}`
+                          : "Check Updates"}
+                      </button>
+                    )}
+                  </div>
+                </div>
                 <div className="flex justify-between">
                   <span className="text-neutral-400">Sidecar Status</span>
                   <span className={engine.ready ? "text-emerald-400 font-medium" : "text-rose-300"}>

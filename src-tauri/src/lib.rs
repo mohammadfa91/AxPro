@@ -1,7 +1,7 @@
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -41,6 +41,29 @@ pub struct FolderListing {
 pub struct EngineStatus {
     pub ready: bool,
     pub port: Option<u16>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub release_notes: String,
+    pub published_at: String,
+    pub asset_name: Option<String>,
+    pub asset_url: Option<String>,
+    pub asset_size: Option<u64>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct UpdateDownloadProgress {
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub percent: Option<f64>,
+    pub status: String,
+    pub saved_path: Option<String>,
     pub error: Option<String>,
 }
 
@@ -532,6 +555,261 @@ fn shutdown_python_engine(state: &EngineState) {
     }
 }
 
+fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    match (parse_semver_triplet(latest), parse_semver_triplet(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+fn sanitize_exe_filename(name: &str) -> Option<String> {
+    let base = Path::new(name).file_name()?.to_str()?;
+    let clean: String = base
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+        .collect();
+    if clean.is_empty() || !clean.to_ascii_lowercase().ends_with(".exe") {
+        return None;
+    }
+    Some(clean)
+}
+
+fn is_allowed_update_url(url: &str) -> bool {
+    url.starts_with("https://github.com/mohammadfa91/AxPro/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
+        || url.starts_with("https://github-releases.githubusercontent.com/")
+}
+
+#[tauri::command]
+fn get_app_version(app: tauri::AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
+async fn check_for_updates(app: tauri::AppHandle) -> Result<UpdateCheckResult, String> {
+    let current_version = app.package_info().version.to_string();
+    let client = reqwest::Client::builder()
+        .user_agent(format!("AxPro/{current_version}"))
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("Failed to initialize updater client: {e}"))?;
+
+    let resp = client
+        .get("https://api.github.com/repos/mohammadfa91/AxPro/releases/latest")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Network request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub update check returned HTTP {}", resp.status()));
+    }
+
+    let payload: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse release metadata: {e}"))?;
+
+    let tag_name = payload
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Release response missing tag_name".to_string())?;
+    let latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
+    let release_url = payload
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/mohammadfa91/AxPro/releases")
+        .to_string();
+    let release_notes = payload
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let published_at = payload
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let assets = payload
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    // Prefer NSIS setup installer (`*setup.exe`), then any `.exe` asset.
+    let picked_asset = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(|n| n.as_str())
+                .map(|n| n.to_ascii_lowercase().ends_with("setup.exe"))
+                .unwrap_or(false)
+        })
+        .or_else(|| {
+            assets.iter().find(|a| {
+                a.get("name")
+                    .and_then(|n| n.as_str())
+                    .map(|n| n.to_ascii_lowercase().ends_with(".exe"))
+                    .unwrap_or(false)
+            })
+        });
+
+    let asset_name = picked_asset
+        .and_then(|a| a.get("name"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let asset_url = picked_asset
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let asset_size = picked_asset
+        .and_then(|a| a.get("size"))
+        .and_then(|v| v.as_u64());
+
+    Ok(UpdateCheckResult {
+        update_available: is_newer_version(&latest_version, &current_version),
+        current_version,
+        latest_version,
+        release_url,
+        release_notes,
+        published_at,
+        asset_name,
+        asset_url,
+        asset_size,
+    })
+}
+
+fn update_download_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local_app).join("AxPro").join("updates");
+    }
+    std::env::temp_dir().join("axpro-updates")
+}
+
+#[tauri::command]
+async fn download_and_launch_update(
+    app: tauri::AppHandle,
+    url: String,
+    file_name: String,
+    launch_after: bool,
+) -> Result<String, String> {
+    if !is_allowed_update_url(&url) {
+        return Err("Untrusted update download URL blocked".to_string());
+    }
+    let clean_name =
+        sanitize_exe_filename(&file_name).ok_or_else(|| "Invalid installer filename".to_string())?;
+    let dir = update_download_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to prepare updates directory: {e}"))?;
+    let dest_path = dir.join(&clean_name);
+
+    let emit_progress = |downloaded: u64,
+                         total: Option<u64>,
+                         status: &str,
+                         saved_path: Option<String>,
+                         error: Option<String>| {
+        let percent = total
+            .filter(|&t| t > 0)
+            .map(|t| ((downloaded as f64 / t as f64) * 100.0).min(100.0));
+        let _ = app.emit(
+            "axpro://update-progress",
+            UpdateDownloadProgress {
+                downloaded,
+                total,
+                percent,
+                status: status.to_string(),
+                saved_path,
+                error,
+            },
+        );
+    };
+
+    let current_version = app.package_info().version.to_string();
+    let client = reqwest::Client::builder()
+        .user_agent(format!("AxPro/{current_version}"))
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| format!("Failed to initialize download client: {e}"))?;
+
+    let mut resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| {
+            let msg = format!("Download request failed: {e}");
+            emit_progress(0, None, "error", None, Some(msg.clone()));
+            msg
+        })?;
+
+    if !resp.status().is_success() {
+        let msg = format!("Installer download returned HTTP {}", resp.status());
+        emit_progress(0, None, "error", None, Some(msg.clone()));
+        return Err(msg);
+    }
+    if !is_allowed_update_url(resp.url().as_str()) {
+        let msg = "Update redirect target blocked".to_string();
+        emit_progress(0, None, "error", None, Some(msg.clone()));
+        return Err(msg);
+    }
+
+    let total = resp.content_length();
+    let mut file = fs::File::create(&dest_path).map_err(|e| {
+        let msg = format!("Failed to create installer file: {e}");
+        emit_progress(0, total, "error", None, Some(msg.clone()));
+        msg
+    })?;
+
+    let mut downloaded: u64 = 0;
+    let mut last_emitted: u64 = 0;
+    emit_progress(0, total, "downloading", None, None);
+
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        let msg = format!("Download interrupted: {e}");
+        emit_progress(downloaded, total, "error", None, Some(msg.clone()));
+        msg
+    })? {
+        file.write_all(&chunk).map_err(|e| {
+            let msg = format!("Failed writing installer to disk: {e}");
+            emit_progress(downloaded, total, "error", None, Some(msg.clone()));
+            msg
+        })?;
+        downloaded += chunk.len() as u64;
+        if downloaded - last_emitted >= 65536 || Some(downloaded) == total {
+            last_emitted = downloaded;
+            emit_progress(downloaded, total, "downloading", None, None);
+        }
+    }
+    file.flush().map_err(|e| format!("Failed flushing installer file: {e}"))?;
+    drop(file);
+
+    let saved = dest_path.to_string_lossy().to_string();
+    emit_progress(downloaded, total, "completed", Some(saved.clone()), None);
+
+    if launch_after {
+        Command::new(&dest_path)
+            .spawn()
+            .map_err(|e| format!("Downloaded to {saved}, but failed to launch installer: {e}"))?;
+    }
+
+    Ok(saved)
+}
+
 pub fn run() {
     let engine_state = EngineState(Arc::new(Mutex::new(EngineRuntime {
         status: EngineStatus {
@@ -554,7 +832,10 @@ pub fn run() {
             pick_save_file,
             file_exists,
             pick_folder,
-            get_engine_status
+            get_engine_status,
+            get_app_version,
+            check_for_updates,
+            download_and_launch_update
         ])
         .setup(move |app| {
             spawn_python_engine(app.handle().clone(), setup_state);
@@ -589,6 +870,23 @@ mod tests {
         assert!(is_supported_ext("jxl"));
         assert!(!is_browser_native("heic"));
         assert!(!is_supported_ext("txt"));
+    }
+
+    #[test]
+    fn semver_and_update_filename_validation() {
+        assert!(is_newer_version("0.1.2", "0.1.1"));
+        assert!(is_newer_version("v0.2.0", "0.1.9"));
+        assert!(!is_newer_version("0.1.1", "0.1.1"));
+        assert!(!is_newer_version("0.1.0", "0.1.1"));
+        assert_eq!(
+            sanitize_exe_filename("AxPro_0.1.2_x64-setup.exe"),
+            Some("AxPro_0.1.2_x64-setup.exe".to_string())
+        );
+        assert_eq!(sanitize_exe_filename("../evil.ps1"), None);
+        assert!(is_allowed_update_url(
+            "https://github.com/mohammadfa91/AxPro/releases/download/v0.1.1/AxPro_0.1.1_x64-setup.exe"
+        ));
+        assert!(!is_allowed_update_url("https://example.com/setup.exe"));
     }
 }
 

@@ -705,3 +705,51 @@ export async function requestAIAutoName(
     items?: Record<string, { caption: string; name: string }>;
   };
 }
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  release_notes: string;
+  published_at: string;
+  asset_name: string | null;
+  asset_url: string | null;
+  asset_size: number | null;
+}
+
+export interface UpdateDownloadProgress {
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+  status: "downloading" | "completed" | "error";
+  saved_path: string | null;
+  error: string | null;
+}
+
+export async function getAppVersion(): Promise<string> {
+  if (!isTauriRuntime()) return "0.1.1";
+  return invoke<string>("get_app_version");
+}
+
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Auto-update check is available in desktop builds only.");
+  }
+  return invoke<UpdateCheckResult>("check_for_updates");
+}
+
+export async function downloadAndLaunchUpdate(
+  url: string,
+  fileName: string,
+  launchAfter: boolean,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Installer download is available in desktop builds only.");
+  }
+  return invoke<string>("download_and_launch_update", {
+    url,
+    fileName,
+    launchAfter,
+  });
+}

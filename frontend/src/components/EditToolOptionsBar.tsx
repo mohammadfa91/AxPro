@@ -1,5 +1,28 @@
-import { Check, Contrast, Crop, RotateCcw, Trash2, X } from "lucide-react";
-import type { EditSelection, EditToolSettings, FloatingSelectionState } from "../editor/types";
+import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
+  Bold,
+  Check,
+  ChevronDown,
+  Contrast,
+  Crop,
+  Italic,
+  RotateCcw,
+  Trash2,
+  X,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { drawStyledShape, SHAPE_TEMPLATES } from "../editor/shapes";
+import { TEXT_FONT_FAMILIES } from "../editor/textLayer";
+import type {
+  EditSelection,
+  EditToolSettings,
+  FloatingSelectionState,
+  ShapeDrawMode,
+  ShapeTemplateId,
+  TextAlignMode,
+} from "../editor/types";
 
 interface EditToolOptionsBarProps {
   settings: EditToolSettings;
@@ -27,7 +50,55 @@ const TOOL_NAMES: Record<EditToolSettings["tool"], string> = {
   eraser: "Eraser",
   bucket: "Paint Bucket",
   eyedropper: "Eyedropper",
+  shape: "Shapes",
+  text: "Text Layer",
 };
+
+const SHAPE_MODES: Array<{ id: ShapeDrawMode; label: string }> = [
+  { id: "filled", label: "Filled" },
+  { id: "outline", label: "Outline" },
+  { id: "both", label: "Both" },
+];
+
+const TEXT_ALIGNS: Array<{
+  id: TextAlignMode;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: "left", label: "Align Left", icon: AlignLeft },
+  { id: "center", label: "Align Center", icon: AlignCenter },
+  { id: "right", label: "Align Right", icon: AlignRight },
+];
+
+function ShapeMiniPreview({
+  template,
+  mode,
+  primaryColor,
+  secondaryColor,
+}: {
+  template: ShapeTemplateId;
+  mode: ShapeDrawMode;
+  primaryColor: string;
+  secondaryColor: string;
+}) {
+  const ref = useRef<HTMLCanvasElement | null>(null);
+  useEffect(() => {
+    const c = ref.current;
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, c.width, c.height);
+    drawStyledShape(ctx, 2, 2, c.width - 4, c.height - 4, {
+      template,
+      mode,
+      primaryColor,
+      secondaryColor,
+      strokeWidth: 1.8,
+    });
+  }, [template, mode, primaryColor, secondaryColor]);
+
+  return <canvas ref={ref} width={18} height={18} className="w-[18px] h-[18px] shrink-0" />;
+}
 
 export function EditToolOptionsBar({
   settings,
@@ -45,8 +116,37 @@ export function EditToolOptionsBar({
   const t = settings.tool;
   const showSize = t === "brush" || t === "pencil" || t === "eraser";
   const showHardness = t === "brush" || t === "eraser";
-  const showOpacity = t === "brush" || t === "pencil" || t === "eraser" || t === "bucket";
+  const showOpacity =
+    t === "brush" || t === "pencil" || t === "eraser" || t === "bucket" || t === "shape";
   const showTolerance = t === "bucket" || t === "wand";
+
+  const [shapeMenuOpen, setShapeMenuOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const shapeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const shapeMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!shapeMenuOpen) return;
+    const closeOnOutside = (ev: MouseEvent) => {
+      if (
+        shapeMenuRef.current?.contains(ev.target as Node) ||
+        shapeBtnRef.current?.contains(ev.target as Node)
+      ) {
+        return;
+      }
+      setShapeMenuOpen(false);
+    };
+    window.addEventListener("mousedown", closeOnOutside);
+    return () => window.removeEventListener("mousedown", closeOnOutside);
+  }, [shapeMenuOpen]);
+
+  useEffect(() => {
+    if (t !== "shape" && shapeMenuOpen) setShapeMenuOpen(false);
+  }, [t, shapeMenuOpen]);
+
+  const currentShapeSpec =
+    SHAPE_TEMPLATES.find((s) => s.id === settings.shapeTemplate) ?? SHAPE_TEMPLATES[0];
+  const shapeCategories = ["Basic", "Polygons & Stars", "Arrows", "Callouts & Symbols"] as const;
 
   return (
     <div className="h-9 shrink-0 border-b border-neutral-800 bg-neutral-950/90 px-3 flex items-center justify-between gap-3 text-[11px] overflow-x-auto select-none">
@@ -150,6 +250,217 @@ export function EditToolOptionsBar({
             <span className="text-neutral-500">
               Hover to preview pixel · Click/Drag = Primary · Right-Click = Secondary
             </span>
+          </div>
+        )}
+
+        {t === "shape" && (
+          <div className="flex items-center gap-2.5">
+            <button
+              ref={shapeBtnRef}
+              type="button"
+              onClick={() => {
+                if (!shapeMenuOpen && shapeBtnRef.current) {
+                  const r = shapeBtnRef.current.getBoundingClientRect();
+                  setMenuPos({
+                    left: Math.min(window.innerWidth - 320, Math.max(8, r.left)),
+                    top: r.bottom + 4,
+                  });
+                }
+                setShapeMenuOpen((v) => !v);
+              }}
+              className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-neutral-100 cursor-pointer"
+              title="Choose Shape Template"
+            >
+              <ShapeMiniPreview
+                template={settings.shapeTemplate}
+                mode="both"
+                primaryColor="#38bdf8"
+                secondaryColor="#e2e8f0"
+              />
+              <span className="font-medium">{currentShapeSpec.label}</span>
+              <ChevronDown className="w-3 h-3 text-neutral-400" />
+            </button>
+
+            <div className="flex items-center rounded bg-neutral-900 border border-neutral-800 p-0.5">
+              {SHAPE_MODES.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => onChange({ ...settings, shapeMode: m.id })}
+                  className={`px-2 py-0.5 rounded text-[10px] font-medium cursor-pointer transition-colors ${
+                    settings.shapeMode === m.id
+                      ? "bg-sky-500 text-neutral-950"
+                      : "text-neutral-400 hover:text-neutral-200"
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
+            {settings.shapeMode !== "filled" && (
+              <label className="flex items-center gap-1.5 text-neutral-300">
+                <span className="text-neutral-400">Border</span>
+                <input
+                  type="range"
+                  min={1}
+                  max={48}
+                  value={settings.shapeStrokeWidth}
+                  onChange={(e) =>
+                    onChange({ ...settings, shapeStrokeWidth: Number(e.target.value) })
+                  }
+                  className="w-16 accent-sky-400 cursor-pointer"
+                />
+                <span className="font-mono text-sky-300 w-7">{settings.shapeStrokeWidth}px</span>
+              </label>
+            )}
+
+            <span className="text-neutral-500 hidden xl:inline">
+              Drag to place · Shift = 1:1 · Alt = From center
+            </span>
+          </div>
+        )}
+
+        {t === "text" && (
+          <div className="flex items-center gap-2">
+            <select
+              value={settings.textFontFamily}
+              onChange={(e) => onChange({ ...settings, textFontFamily: e.target.value })}
+              aria-label="Font family"
+              className="rounded bg-neutral-900 border border-neutral-800 px-1.5 py-0.5 text-[11px] text-neutral-200 focus:outline-none focus:border-sky-500 cursor-pointer"
+            >
+              {TEXT_FONT_FAMILIES.map((f) => (
+                <option key={f} value={f}>
+                  {f}
+                </option>
+              ))}
+            </select>
+
+            <label className="flex items-center gap-1 text-neutral-300">
+              <span className="text-neutral-400">Size</span>
+              <input
+                type="range"
+                min={8}
+                max={220}
+                value={settings.textFontSize}
+                onChange={(e) =>
+                  onChange({ ...settings, textFontSize: Number(e.target.value) })
+                }
+                className="w-16 accent-sky-400 cursor-pointer"
+              />
+              <span className="font-mono text-sky-300 w-8">{settings.textFontSize}px</span>
+            </label>
+
+            <div className="flex items-center rounded bg-neutral-900 border border-neutral-800 p-0.5 gap-0.5">
+              <button
+                type="button"
+                onClick={() => onChange({ ...settings, textBold: !settings.textBold })}
+                title="Bold"
+                className={`p-1 rounded cursor-pointer ${
+                  settings.textBold
+                    ? "bg-sky-500 text-neutral-950"
+                    : "text-neutral-400 hover:text-neutral-100"
+                }`}
+              >
+                <Bold className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onChange({ ...settings, textItalic: !settings.textItalic })}
+                title="Italic"
+                className={`p-1 rounded cursor-pointer ${
+                  settings.textItalic
+                    ? "bg-sky-500 text-neutral-950"
+                    : "text-neutral-400 hover:text-neutral-100"
+                }`}
+              >
+                <Italic className="w-3 h-3" />
+              </button>
+            </div>
+
+            <div className="flex items-center rounded bg-neutral-900 border border-neutral-800 p-0.5 gap-0.5">
+              {TEXT_ALIGNS.map(({ id, label, icon: AlignIcon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => onChange({ ...settings, textAlign: id })}
+                  title={label}
+                  className={`p-1 rounded cursor-pointer ${
+                    settings.textAlign === id
+                      ? "bg-sky-500 text-neutral-950"
+                      : "text-neutral-400 hover:text-neutral-100"
+                  }`}
+                >
+                  <AlignIcon className="w-3 h-3" />
+                </button>
+              ))}
+            </div>
+
+            <label className="flex items-center gap-1 text-neutral-300" title="Uses Secondary color">
+              <span className="text-neutral-400">Outline</span>
+              <input
+                type="range"
+                min={0}
+                max={12}
+                value={settings.textStrokeWidth}
+                onChange={(e) =>
+                  onChange({ ...settings, textStrokeWidth: Number(e.target.value) })
+                }
+                className="w-12 accent-sky-400 cursor-pointer"
+              />
+              <span className="font-mono text-sky-300 w-6">{settings.textStrokeWidth}px</span>
+            </label>
+
+            <span className="text-neutral-500 hidden xl:inline">
+              Click canvas to add · Click existing text layer to edit
+            </span>
+          </div>
+        )}
+
+        {shapeMenuOpen && menuPos && (
+          <div
+            ref={shapeMenuRef}
+            style={{ left: `${menuPos.left}px`, top: `${menuPos.top}px` }}
+            className="fixed z-50 w-[308px] max-h-[340px] overflow-y-auto rounded-xl border border-neutral-700 bg-neutral-950/98 backdrop-blur-md shadow-2xl p-2.5 space-y-2"
+          >
+            {shapeCategories.map((cat) => {
+              const items = SHAPE_TEMPLATES.filter((s) => s.category === cat);
+              return (
+                <div key={cat} className="space-y-1">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400 px-1">
+                    {cat}
+                  </div>
+                  <div className="grid grid-cols-6 gap-1">
+                    {items.map((item) => {
+                      const active = settings.shapeTemplate === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          title={item.label}
+                          onClick={() => {
+                            onChange({ ...settings, shapeTemplate: item.id });
+                            setShapeMenuOpen(false);
+                          }}
+                          className={`h-9 rounded-lg border flex items-center justify-center cursor-pointer transition-colors ${
+                            active
+                              ? "bg-sky-500/20 border-sky-400"
+                              : "bg-neutral-900/90 border-neutral-800 hover:border-neutral-600"
+                          }`}
+                        >
+                          <ShapeMiniPreview
+                            template={item.id}
+                            mode="both"
+                            primaryColor={active ? "#38bdf8" : "#94a3b8"}
+                            secondaryColor={active ? "#f8fafc" : "#cbd5e1"}
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

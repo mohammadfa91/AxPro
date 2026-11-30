@@ -8,7 +8,9 @@ import {
   Paintbrush,
   Pencil,
   Pipette,
+  Shapes,
   SquareDashed,
+  Type,
   Wand2,
 } from "lucide-react";
 import type { EditToolId, EditToolSettings } from "../editor/types";
@@ -37,6 +39,10 @@ const TOOL_GROUPS: Array<
     { id: "eraser", label: "Eraser", shortcut: "N", icon: Eraser },
     { id: "bucket", label: "Paint Bucket Fill", shortcut: "G", icon: PaintBucket },
     { id: "eyedropper", label: "Eyedropper (Alt+Click in paint)", shortcut: "I", icon: Pipette },
+  ],
+  [
+    { id: "shape", label: "Shapes (Filled / Outline / Both)", shortcut: "O", icon: Shapes },
+    { id: "text", label: "Text Layer Tool", shortcut: "T", icon: Type },
   ],
 ];
 

@@ -17,7 +17,52 @@ export type EditToolId =
   | "select_ellipse"
   | "select_lasso"
   | "wand"
+  | "shape"
+  | "text"
   | "hand";
+
+export type ShapeTemplateId =
+  | "rect"
+  | "rounded_rect"
+  | "ellipse"
+  | "triangle"
+  | "right_triangle"
+  | "diamond"
+  | "pentagon"
+  | "hexagon"
+  | "octagon"
+  | "star5"
+  | "star6"
+  | "burst"
+  | "arrow_right"
+  | "arrow_left"
+  | "arrow_up"
+  | "arrow_down"
+  | "arrow_double"
+  | "chevron"
+  | "callout"
+  | "cross"
+  | "heart"
+  | "cloud"
+  | "lightning";
+
+export type ShapeDrawMode = "filled" | "outline" | "both";
+
+export type TextAlignMode = "left" | "center" | "right";
+
+export interface TextLayerMeta {
+  text: string;
+  x: number;
+  y: number;
+  fontFamily: string;
+  fontSize: number;
+  bold: boolean;
+  italic: boolean;
+  align: TextAlignMode;
+  color: string;
+  strokeColor: string;
+  strokeWidth: number;
+}
 
 export interface EditToolSettings {
   tool: EditToolId;
@@ -28,6 +73,15 @@ export interface EditToolSettings {
   opacity: number; // 1..100 %
   tolerance: number; // 0..255 for bucket & magic wand
   antialiased: boolean;
+  shapeTemplate: ShapeTemplateId;
+  shapeMode: ShapeDrawMode;
+  shapeStrokeWidth: number; // 1..64 px
+  textFontFamily: string;
+  textFontSize: number; // 8..240 px
+  textBold: boolean;
+  textItalic: boolean;
+  textAlign: TextAlignMode;
+  textStrokeWidth: number; // 0..16 px
 }
 
 export interface SelectionRect {
@@ -82,6 +136,8 @@ export interface EditLayer {
   opacity: number; // 0..100
   blendMode: EditBlendMode;
   canvas: HTMLCanvasElement;
+  /** Present on non-destructively editable Text Layers */
+  textMeta?: TextLayerMeta;
 }
 
 export interface LayerMetaSnapshot {
@@ -91,6 +147,7 @@ export interface LayerMetaSnapshot {
   opacity: number;
   blendMode: EditBlendMode;
   canvas: HTMLCanvasElement;
+  textMeta?: TextLayerMeta;
 }
 
 export type EditHistoryOp =
