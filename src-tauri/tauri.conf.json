@@ -1,0 +1,86 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "AxPro",
+  "version": "0.1.0",
+  "identifier": "com.axpro.viewer",
+  "build": {
+    "beforeDevCommand": "npm --prefix frontend run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm --prefix frontend run build",
+    "frontendDist": "../frontend/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "AxPro",
+        "width": 1360,
+        "height": 860,
+        "minWidth": 800,
+        "minHeight": 560,
+        "resizable": true,
+        "decorations": false,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost http://127.0.0.1:* data: blob:; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* ws://127.0.0.1:*; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'",
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["**"]
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "AxPro",
+    "shortDescription": "Fast Photo Viewer, Side-by-Side Compare, Cutout & AI Studio",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../engine/main.py": "engine/main.py",
+      "../engine/requirements.txt": "engine/requirements.txt",
+      "../engine/core/*.py": "engine/core/",
+      "../engine/tools/*.py": "engine/tools/",
+      "icons/file-jpg.ico": "icons/file-jpg.ico",
+      "icons/file-png.ico": "icons/file-png.ico",
+      "icons/file-other.ico": "icons/file-other.ico"
+    },
+    "fileAssociations": [
+      {
+        "ext": ["jpg", "jpeg"],
+        "name": "AxPro JPEG Image",
+        "description": "JPEG Image (AxPro)",
+        "mimeType": "image/jpeg"
+      },
+      {
+        "ext": ["png"],
+        "name": "AxPro PNG Image",
+        "description": "PNG Image (AxPro)",
+        "mimeType": "image/png"
+      },
+      {
+        "ext": ["webp", "avif", "heic", "heif", "jxl", "tif", "tiff", "bmp", "gif", "ico", "svg", "tga"],
+        "name": "AxPro Image",
+        "description": "Image File (AxPro)",
+        "mimeType": "image/webp"
+      }
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "both",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "headerImage": "icons/nsis-header.bmp",
+        "sidebarImage": "icons/nsis-sidebar.bmp",
+        "startMenuFolder": "AxPro",
+        "displayLanguageSelector": false,
+        "installerHooks": "nsis/hooks.nsh"
+      }
+    }
+  }
+}

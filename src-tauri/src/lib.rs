@@ -1,0 +1,535 @@
+use serde::Serialize;
+use std::cmp::Ordering;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use tauri::{Emitter, Manager, RunEvent, State};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+const BROWSER_NATIVE_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "svg", "avif",
+];
+
+const ENGINE_DECODED_EXTS: &[&str] = &[
+    "tif", "tiff", "ico", "heic", "heif", "jxl", "tga",
+];
+
+#[derive(Clone, Serialize)]
+pub struct ImageEntry {
+    pub path: String,
+    pub name: String,
+    pub ext: String,
+    pub size_bytes: u64,
+    pub browser_native: bool,
+}
+
+#[derive(Clone, Serialize)]
+pub struct FolderListing {
+    pub active_file: Option<String>,
+    pub folder: String,
+    pub files: Vec<ImageEntry>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct EngineStatus {
+    pub ready: bool,
+    pub port: Option<u16>,
+    pub error: Option<String>,
+}
+
+struct EngineRuntime {
+    status: EngineStatus,
+    child: Option<Child>,
+}
+
+#[derive(Clone)]
+struct EngineState(Arc<Mutex<EngineRuntime>>);
+
+fn ext_lower(path: &Path) -> String {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_supported_ext(ext: &str) -> bool {
+    BROWSER_NATIVE_EXTS.contains(&ext) || ENGINE_DECODED_EXTS.contains(&ext)
+}
+
+fn is_browser_native(ext: &str) -> bool {
+    BROWSER_NATIVE_EXTS.contains(&ext)
+}
+
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                let mut anum = String::new();
+                while let Some(c) = ai.peek().copied() {
+                    if c.is_ascii_digit() {
+                        anum.push(c);
+                        ai.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut bnum = String::new();
+                while let Some(c) = bi.peek().copied() {
+                    if c.is_ascii_digit() {
+                        bnum.push(c);
+                        bi.next();
+                    } else {
+                        break;
+                    }
+                }
+                let atrim = anum.trim_start_matches('0');
+                let btrim = bnum.trim_start_matches('0');
+                match atrim.len().cmp(&btrim.len()).then_with(|| atrim.cmp(btrim)) {
+                    Ordering::Equal => match anum.len().cmp(&bnum.len()) {
+                        Ordering::Equal => continue,
+                        non_eq => return non_eq,
+                    },
+                    non_eq => return non_eq,
+                }
+            }
+            (Some(ac), Some(bc)) => {
+                ai.next();
+                bi.next();
+                let ord = ac
+                    .to_ascii_lowercase()
+                    .cmp(&bc.to_ascii_lowercase())
+                    .then_with(|| ac.cmp(&bc));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+fn scan_directory(dir: &Path) -> Vec<ImageEntry> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+
+    let mut items: Vec<ImageEntry> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let ext = ext_lower(&path);
+            if !is_supported_ext(&ext) {
+                return None;
+            }
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            Some(ImageEntry {
+                path: path.to_string_lossy().to_string(),
+                name,
+                ext: ext.clone(),
+                size_bytes,
+                browser_native: is_browser_native(&ext),
+            })
+        })
+        .collect();
+
+    items.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+    items
+}
+
+fn resolve_target(raw_path: &str) -> Result<FolderListing, String> {
+    let target = PathBuf::from(raw_path);
+    if !target.exists() {
+        return Err(format!("Path does not exist: {raw_path}"));
+    }
+    let canonical = fs::canonicalize(&target).unwrap_or(target);
+    // Strip Windows \\?\ verbatim prefix when safe for cleaner UI display & web paths.
+    let clean_str = canonical.to_string_lossy().to_string();
+    let normalized = PathBuf::from(clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str));
+
+    if normalized.is_dir() {
+        let files = scan_directory(&normalized);
+        let active_file = files.first().map(|f| f.path.clone());
+        return Ok(FolderListing {
+            active_file,
+            folder: normalized.to_string_lossy().to_string(),
+            files,
+        });
+    }
+
+    let parent = normalized
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut files = scan_directory(&parent);
+    let target_str = normalized.to_string_lossy().to_string();
+
+    if !files
+        .iter()
+        .any(|f| f.path.eq_ignore_ascii_case(&target_str))
+    {
+        let ext = ext_lower(&normalized);
+        let size_bytes = fs::metadata(&normalized).map(|m| m.len()).unwrap_or(0);
+        let name = normalized
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        files.insert(
+            0,
+            ImageEntry {
+                path: target_str.clone(),
+                name,
+                ext: ext.clone(),
+                size_bytes,
+                browser_native: is_browser_native(&ext),
+            },
+        );
+    }
+
+    Ok(FolderListing {
+        active_file: Some(target_str),
+        folder: parent.to_string_lossy().to_string(),
+        files,
+    })
+}
+
+#[tauri::command]
+fn get_launch_target() -> Option<FolderListing> {
+    let arg = std::env::args().nth(1)?;
+    if arg.starts_with('-') {
+        return None;
+    }
+    resolve_target(&arg).ok()
+}
+
+#[tauri::command]
+fn open_path(path: String) -> Result<FolderListing, String> {
+    resolve_target(&path)
+}
+
+#[tauri::command]
+fn pick_image_file() -> Option<String> {
+    let mut all_exts: Vec<&str> = Vec::with_capacity(BROWSER_NATIVE_EXTS.len() + ENGINE_DECODED_EXTS.len());
+    all_exts.extend_from_slice(BROWSER_NATIVE_EXTS);
+    all_exts.extend_from_slice(ENGINE_DECODED_EXTS);
+
+    rfd::FileDialog::new()
+        .add_filter("Images", &all_exts)
+        .pick_file()
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn pick_image_files() -> Vec<ImageEntry> {
+    let mut all_exts: Vec<&str> = Vec::with_capacity(BROWSER_NATIVE_EXTS.len() + ENGINE_DECODED_EXTS.len());
+    all_exts.extend_from_slice(BROWSER_NATIVE_EXTS);
+    all_exts.extend_from_slice(ENGINE_DECODED_EXTS);
+
+    let Some(paths) = rfd::FileDialog::new()
+        .add_filter("Images", &all_exts)
+        .pick_files()
+    else {
+        return Vec::new();
+    };
+
+    paths
+        .into_iter()
+        .filter_map(|p| entry_from_path(&p))
+        .collect()
+}
+
+fn entry_from_path(path: &Path) -> Option<ImageEntry> {
+    if !path.is_file() {
+        return None;
+    }
+    let ext = ext_lower(path);
+    if !is_supported_ext(&ext) {
+        return None;
+    }
+    let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+    Some(ImageEntry {
+        path: path.to_string_lossy().to_string(),
+        name,
+        ext: ext.clone(),
+        size_bytes,
+        browser_native: is_browser_native(&ext),
+    })
+}
+
+#[tauri::command]
+fn inspect_dropped_paths(paths: Vec<String>) -> Vec<ImageEntry> {
+    paths
+        .into_iter()
+        .filter_map(|p| entry_from_path(Path::new(&p)))
+        .collect()
+}
+
+#[tauri::command]
+fn pick_save_file(
+    default_dir: Option<String>,
+    default_name: String,
+    format_label: String,
+    extensions: Vec<String>,
+) -> Option<String> {
+    let mut dialog = rfd::FileDialog::new().set_file_name(&default_name);
+    if let Some(dir) = default_dir {
+        let p = PathBuf::from(dir);
+        if p.is_dir() {
+            dialog = dialog.set_directory(p);
+        }
+    }
+    let ext_refs: Vec<&str> = extensions.iter().map(|s| s.as_str()).collect();
+    if !ext_refs.is_empty() {
+        dialog = dialog.add_filter(&format_label, &ext_refs);
+    }
+    dialog.save_file().map(|mut p| {
+        if p.extension().is_none() {
+            if let Some(first_ext) = extensions.first() {
+                p.set_extension(first_ext);
+            }
+        }
+        p.to_string_lossy().to_string()
+    })
+}
+
+#[tauri::command]
+fn file_exists(path: String) -> bool {
+    Path::new(&path).is_file()
+}
+
+#[tauri::command]
+fn pick_folder() -> Option<String> {
+    rfd::FileDialog::new()
+        .pick_folder()
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn get_engine_status(state: State<'_, EngineState>) -> EngineStatus {
+    state
+        .0
+        .lock()
+        .map(|guard| guard.status.clone())
+        .unwrap_or(EngineStatus {
+            ready: false,
+            port: None,
+            error: Some("Engine state lock poisoned".to_string()),
+        })
+}
+
+fn find_engine_paths(app: &tauri::AppHandle) -> Option<(PathBuf, PathBuf)> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd.clone());
+        if let Some(parent) = cwd.parent() {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            roots.push(exe_dir.to_path_buf());
+        }
+    }
+    if let Ok(res_dir) = app.path().resource_dir() {
+        roots.push(res_dir);
+    }
+
+    let mut local_venv_py: Option<PathBuf> = None;
+    #[cfg(windows)]
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let candidate = PathBuf::from(local_app)
+            .join("AxPro")
+            .join("engine")
+            .join(".venv")
+            .join("Scripts")
+            .join("python.exe");
+        if candidate.is_file() {
+            local_venv_py = Some(candidate);
+        }
+    }
+
+    for root in roots {
+        let script = root.join("engine").join("main.py");
+        if script.is_file() {
+            let venv_py = root
+                .join("engine")
+                .join(".venv")
+                .join("Scripts")
+                .join("python.exe");
+            let python_bin = if venv_py.is_file() {
+                venv_py
+            } else if let Some(ref user_venv) = local_venv_py {
+                user_venv.clone()
+            } else {
+                PathBuf::from("python")
+            };
+            return Some((python_bin, script));
+        }
+    }
+    None
+}
+
+fn spawn_python_engine(app: tauri::AppHandle, state: EngineState) {
+    std::thread::spawn(move || {
+        let Some((python_bin, script_path)) = find_engine_paths(&app) else {
+            if let Ok(mut guard) = state.0.lock() {
+                guard.status = EngineStatus {
+                    ready: false,
+                    port: None,
+                    error: Some("Could not locate engine/main.py".to_string()),
+                };
+                let _ = app.emit("axpro://engine-status", guard.status.clone());
+            }
+            return;
+        };
+
+        let engine_dir = script_path.parent().unwrap_or_else(|| Path::new("."));
+        let mut cmd = Command::new(&python_bin);
+        cmd.arg(&script_path)
+            .arg("--port")
+            .arg("0")
+            .current_dir(engine_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                if let Ok(mut guard) = state.0.lock() {
+                    guard.status = EngineStatus {
+                        ready: false,
+                        port: None,
+                        error: Some(format!("Failed to start Python engine: {err}")),
+                    };
+                    let _ = app.emit("axpro://engine-status", guard.status.clone());
+                }
+                return;
+            }
+        };
+
+        let stdout = child.stdout.take();
+        if let Ok(mut guard) = state.0.lock() {
+            guard.child = Some(child);
+        }
+
+        if let Some(out) = stdout {
+            let reader = BufReader::new(out);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(json_part) = line.strip_prefix("AXPRO_ENGINE_READY ") {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_part) {
+                        if let Some(port) = val.get("port").and_then(|p| p.as_u64()) {
+                            let status = EngineStatus {
+                                ready: true,
+                                port: Some(port as u16),
+                                error: None,
+                            };
+                            if let Ok(mut guard) = state.0.lock() {
+                                guard.status = status.clone();
+                            }
+                            let _ = app.emit("axpro://engine-status", status);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn shutdown_python_engine(state: &EngineState) {
+    if let Ok(mut guard) = state.0.lock() {
+        if let Some(mut child) = guard.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+pub fn run() {
+    let engine_state = EngineState(Arc::new(Mutex::new(EngineRuntime {
+        status: EngineStatus {
+            ready: false,
+            port: None,
+            error: None,
+        },
+        child: None,
+    })));
+
+    let setup_state = engine_state.clone();
+    let app = tauri::Builder::default()
+        .manage(engine_state.clone())
+        .invoke_handler(tauri::generate_handler![
+            get_launch_target,
+            open_path,
+            pick_image_file,
+            pick_image_files,
+            inspect_dropped_paths,
+            pick_save_file,
+            file_exists,
+            pick_folder,
+            get_engine_status
+        ])
+        .setup(move |app| {
+            spawn_python_engine(app.handle().clone(), setup_state);
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building AxPro application");
+
+    app.run(move |_app_handle, event| {
+        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+            shutdown_python_engine(&engine_state);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_sort_orders_numbers_numerically() {
+        let mut names = vec!["item_10.png", "item_2.png", "item_1.png", "item_20.png"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, vec!["item_1.png", "item_2.png", "item_10.png", "item_20.png"]);
+    }
+
+    #[test]
+    fn extension_classification_matches_plan() {
+        assert!(is_browser_native("png"));
+        assert!(is_browser_native("avif"));
+        assert!(is_supported_ext("heic"));
+        assert!(is_supported_ext("jxl"));
+        assert!(!is_browser_native("heic"));
+        assert!(!is_supported_ext("txt"));
+    }
+}
+

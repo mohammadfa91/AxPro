@@ -1,0 +1,707 @@
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+
+export interface ImageEntry {
+  path: string;
+  name: string;
+  ext: string;
+  size_bytes: number;
+  browser_native: boolean;
+  /** Present for in-memory clipboard pastes or non-destructive Studio edits */
+  objectUrl?: string;
+  /** Original disk path preserved across non-destructive Studio edits */
+  originPath?: string;
+}
+
+export interface ToolParamSchema {
+  name: string;
+  label: string;
+  type: "float" | "int" | "bool" | "select" | "color" | "str";
+  default: string | number | boolean;
+  min?: number | null;
+  max?: number | null;
+  step?: number | null;
+  options?: string[];
+  description?: string;
+}
+
+export interface ToolSchema {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  supports_preview: boolean;
+  modifies_canvas: boolean;
+  is_plugin: boolean;
+  source_file: string | null;
+  params: ToolParamSchema[];
+}
+
+export interface ToolsListResponse {
+  revision: number;
+  plugins_dir: string;
+  tools: ToolSchema[];
+  plugin_errors: Record<string, string>;
+}
+
+export interface OverlayBox {
+  id: string;
+  label: string;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  color: string;
+}
+
+export interface SeparatedItemMeta {
+  id: string;
+  index: number;
+  row: number;
+  col: number;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  default_name: string;
+}
+
+export interface RunToolResponse {
+  tool_id: string;
+  summary: string;
+  result_data_url: string | null;
+  width: number;
+  height: number;
+  overlays: OverlayBox[];
+  output_paths: string[];
+  metadata: Record<string, unknown>;
+}
+
+export interface TransformResponse {
+  result_data_url: string;
+  width: number;
+  height: number;
+}
+
+export interface AIDownloadInfo {
+  status?: "idle" | "downloading" | "paused" | "completed" | "cancelled" | "error";
+  active?: boolean;
+  progress?: number;
+  downloaded_bytes?: number;
+  total_bytes?: number;
+  stage?: string;
+  error?: string | null;
+}
+
+export interface AIModelInfo {
+  id: string;
+  name: string;
+  filename: string;
+  approx_mb: number;
+  input_size: number;
+  category: string;
+  online?: boolean;
+  description: string;
+  downloaded: boolean;
+  disk_bytes: number;
+  loaded: boolean;
+  download?: AIDownloadInfo;
+}
+
+export interface GeminiModelOption {
+  id: string;
+  name: string;
+}
+
+export interface AIStatusResponse {
+  runtime_installed: boolean;
+  runtime_version: string | null;
+  providers: string[];
+  active_provider: string | null;
+  runtime_installing: boolean;
+  runtime_error: string | null;
+  runtime_download?: AIDownloadInfo;
+  models_dir: string;
+  gemini_configured?: boolean;
+  gemini_key_masked?: string;
+  gemini_model?: string;
+  gemini_models?: GeminiModelOption[];
+  models: AIModelInfo[];
+}
+
+export function formatAIModelLabel(
+  model: AIModelInfo,
+  aiStatus?: AIStatusResponse | null,
+  includeMissingHint = true,
+): string {
+  if (model.online) {
+    const ready = Boolean(aiStatus?.gemini_configured || model.downloaded);
+    if (ready) {
+      const gm = aiStatus?.gemini_model;
+      return gm ? `Gemini: ${gm} ✓` : `${model.name} ✓`;
+    }
+    return includeMissingHint ? `${model.name} (API key needed)` : model.name;
+  }
+  if (model.downloaded) return `${model.name} ✓`;
+  return includeMissingHint ? `${model.name} (not downloaded)` : model.name;
+}
+
+export type MaskToolMode = "erase" | "restore" | "lasso-erase" | "lasso-restore";
+
+export interface MaskEditorState {
+  active: boolean;
+  mode: MaskToolMode;
+  brushSize: number;
+  hardness: number; // 0..100
+}
+
+export interface BatchJobStatus {
+  job_id: string;
+  status: "running" | "cancelling" | "completed" | "cancelled" | "error";
+  total: number;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  progress: number;
+  output_dir: string;
+  current_file: string;
+  outputs: string[];
+  errors: string[];
+}
+
+export interface EngineHealth {
+  status: string;
+  version: string;
+  pid: number;
+  codecs: string[];
+}
+
+export interface FolderListing {
+  active_file: string | null;
+  folder: string;
+  files: ImageEntry[];
+}
+
+export interface EngineStatus {
+  ready: boolean;
+  port: number | null;
+  error: string | null;
+}
+
+export interface ImageInfo {
+  path: string;
+  name: string;
+  width: number;
+  height: number;
+  format: string;
+  mode: string;
+  has_alpha: boolean;
+  size_bytes: number;
+}
+
+export interface ExportFormatSpec {
+  id: string;
+  label: string;
+  pillow_format: string;
+  default_ext: string;
+  extensions: string[];
+  supports_alpha: boolean;
+  supports_quality: boolean;
+  supports_lossless: boolean;
+  supports_metadata: boolean;
+}
+
+export interface ExportPreviewResult {
+  format: string;
+  size_bytes: number;
+  original_size_bytes: number;
+  width: number;
+  height: number;
+  preview_data_url: string | null;
+}
+
+export interface ExportSaveResult {
+  saved_path: string;
+  format: string;
+  size_bytes: number;
+  width: number;
+  height: number;
+}
+
+export type BackdropMode = "checker-dark" | "checker-light" | "solid-black" | "solid-white";
+export type LayoutMode = "1" | "2h" | "2v" | "4" | "6";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export async function getLaunchTarget(): Promise<FolderListing | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<FolderListing | null>("get_launch_target");
+}
+
+export async function openPath(path: string): Promise<FolderListing> {
+  return invoke<FolderListing>("open_path", { path });
+}
+
+export async function pickImageFile(): Promise<string | null> {
+  return invoke<string | null>("pick_image_file");
+}
+
+export async function pickImageFiles(): Promise<ImageEntry[]> {
+  return invoke<ImageEntry[]>("pick_image_files");
+}
+
+export async function inspectDroppedPaths(paths: string[]): Promise<ImageEntry[]> {
+  return invoke<ImageEntry[]>("inspect_dropped_paths", { paths });
+}
+
+export async function pickSaveFile(opts: {
+  defaultDir?: string;
+  defaultName: string;
+  formatLabel: string;
+  extensions: string[];
+}): Promise<string | null> {
+  return invoke<string | null>("pick_save_file", {
+    defaultDir: opts.defaultDir ?? null,
+    defaultName: opts.defaultName,
+    formatLabel: opts.formatLabel,
+    extensions: opts.extensions,
+  });
+}
+
+export async function fileExists(path: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("file_exists", { path });
+}
+
+export async function pickFolder(): Promise<string | null> {
+  return invoke<string | null>("pick_folder");
+}
+
+export async function getEngineStatus(): Promise<EngineStatus> {
+  if (!isTauriRuntime()) {
+    return { ready: false, port: null, error: "Not running inside Tauri" };
+  }
+  return invoke<EngineStatus>("get_engine_status");
+}
+
+export function engineBaseUrl(status: EngineStatus): string | null {
+  if (!status.ready || status.port == null) return null;
+  return `http://127.0.0.1:${status.port}`;
+}
+
+export function resolveImageSrc(
+  entry: ImageEntry,
+  engine: EngineStatus,
+  maxDim?: number,
+): string | null {
+  if (entry.objectUrl) return entry.objectUrl;
+  if (entry.browser_native) {
+    return isTauriRuntime() ? convertFileSrc(entry.path) : entry.path;
+  }
+  const base = engineBaseUrl(engine);
+  if (!base) return null;
+  const params = new URLSearchParams({ path: entry.path });
+  if (maxDim) params.set("max_dim", String(maxDim));
+  return `${base}/image/render?${params.toString()}`;
+}
+
+export async function fetchImageInfo(
+  entry: ImageEntry,
+  engine: EngineStatus,
+): Promise<ImageInfo | null> {
+  if (entry.objectUrl) return null;
+  const base = engineBaseUrl(engine);
+  if (!base) return null;
+  const res = await fetch(`${base}/image/info?path=${encodeURIComponent(entry.path)}`);
+  if (!res.ok) return null;
+  return (await res.json()) as ImageInfo;
+}
+
+export async function fetchExportFormats(engine: EngineStatus): Promise<ExportFormatSpec[]> {
+  const base = engineBaseUrl(engine);
+  if (!base) return [];
+  const res = await fetch(`${base}/formats`);
+  if (!res.ok) return [];
+  const data = (await res.json()) as { formats: ExportFormatSpec[] };
+  return data.formats;
+}
+
+export async function entryToImageB64IfNeeded(
+  entry: ImageEntry,
+  engine: EngineStatus,
+): Promise<{ path?: string; image_b64?: string }> {
+  // Clipboard images and SVGs are rasterized on the client canvas to PNG bytes for export.
+  if (entry.objectUrl || entry.ext.toLowerCase() === "svg") {
+    const src = resolveImageSrc(entry, engine);
+    if (!src) throw new Error("Image source not ready");
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error("Failed to rasterize image"));
+      img.src = src;
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalWidth || 512;
+    canvas.height = img.naturalHeight || 512;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas context unavailable");
+    ctx.drawImage(img, 0, 0);
+    return { image_b64: canvas.toDataURL("image/png") };
+  }
+  return { path: entry.path };
+}
+
+export async function requestExportPreview(
+  engine: EngineStatus,
+  payload: {
+    path?: string;
+    image_b64?: string;
+    format: string;
+    quality: number;
+    lossless: boolean;
+    matte_color: string;
+    strip_metadata: boolean;
+    resize_mode?: string;
+    resize_value?: number;
+    preview_max_dim?: number;
+  },
+): Promise<ExportPreviewResult> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready yet");
+  const res = await fetch(`${base}/image/export/preview`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const msg = await res.text();
+    throw new Error(msg || "Export preview failed");
+  }
+  return (await res.json()) as ExportPreviewResult;
+}
+
+export async function requestExportSave(
+  engine: EngineStatus,
+  payload: {
+    path?: string;
+    image_b64?: string;
+    output_path: string;
+    format: string;
+    quality: number;
+    lossless: boolean;
+    matte_color: string;
+    strip_metadata: boolean;
+    resize_mode?: string;
+    resize_value?: number;
+  },
+): Promise<ExportSaveResult> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready yet");
+  const res = await fetch(`${base}/image/export/save`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const msg = await res.text();
+    throw new Error(msg || "Export save failed");
+  }
+  return (await res.json()) as ExportSaveResult;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function parentDirOf(filePath: string): string | undefined {
+  const idx = Math.max(filePath.lastIndexOf("\\"), filePath.lastIndexOf("/"));
+  return idx > 0 ? filePath.slice(0, idx) : undefined;
+}
+
+export function fileStemOf(fileName: string): string {
+  const dot = fileName.lastIndexOf(".");
+  return dot > 0 ? fileName.slice(0, dot) : fileName;
+}
+
+export async function fetchTools(engine: EngineStatus): Promise<ToolsListResponse | null> {
+  const base = engineBaseUrl(engine);
+  if (!base) return null;
+  const res = await fetch(`${base}/tools`);
+  if (!res.ok) return null;
+  return (await res.json()) as ToolsListResponse;
+}
+
+export async function reloadTools(engine: EngineStatus): Promise<ToolsListResponse | null> {
+  const base = engineBaseUrl(engine);
+  if (!base) return null;
+  const res = await fetch(`${base}/tools/reload`, { method: "POST" });
+  if (!res.ok) return null;
+  return (await res.json()) as ToolsListResponse;
+}
+
+export async function runEngineTool(
+  engine: EngineStatus,
+  payload: {
+    tool_id: string;
+    path?: string;
+    image_b64?: string;
+    params: Record<string, unknown>;
+    preview: boolean;
+  },
+): Promise<RunToolResponse> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready yet");
+  const res = await fetch(`${base}/tools/run`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await res.text());
+  }
+  return (await res.json()) as RunToolResponse;
+}
+
+export async function transformEngineImage(
+  engine: EngineStatus,
+  payload: {
+    path?: string;
+    image_b64?: string;
+    rotate_deg?: number;
+    flip?: "h" | "v";
+    crop?: { x: number; y: number; w: number; h: number };
+  },
+): Promise<TransformResponse> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready yet");
+  const res = await fetch(`${base}/image/transform`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await res.text());
+  }
+  return (await res.json()) as TransformResponse;
+}
+
+export function dataUrlByteSize(dataUrl: string): number {
+  const b64 = dataUrl.split(",", 2)[1] ?? "";
+  return Math.floor((b64.length * 3) / 4);
+}
+
+export async function fetchAIStatus(engine: EngineStatus): Promise<AIStatusResponse | null> {
+  const base = engineBaseUrl(engine);
+  if (!base) return null;
+  const res = await fetch(`${base}/ai/status`);
+  if (!res.ok) return null;
+  return (await res.json()) as AIStatusResponse;
+}
+
+export async function installAIRuntime(
+  engine: EngineStatus,
+  preferGpu = true,
+): Promise<AIStatusResponse> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready");
+  const res = await fetch(`${base}/ai/install_runtime`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prefer_gpu: preferGpu }),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return (await res.json()) as AIStatusResponse;
+}
+
+export async function pauseAIRuntimeInstall(engine: EngineStatus): Promise<AIStatusResponse> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready");
+  const res = await fetch(`${base}/ai/runtime/pause`, { method: "POST" });
+  if (!res.ok) throw new Error(await res.text());
+  return (await res.json()) as AIStatusResponse;
+}
+
+export async function cancelAIRuntimeInstall(engine: EngineStatus): Promise<AIStatusResponse> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready");
+  const res = await fetch(`${base}/ai/runtime/cancel`, { method: "POST" });
+  if (!res.ok) throw new Error(await res.text());
+  return (await res.json()) as AIStatusResponse;
+}
+
+export async function downloadAIModel(
+  engine: EngineStatus,
+  modelId: string,
+): Promise<AIStatusResponse> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready");
+  const res = await fetch(`${base}/ai/download_model`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model_id: modelId }),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return (await res.json()) as AIStatusResponse;
+}
+
+export async function pauseAIModelDownload(
+  engine: EngineStatus,
+  modelId: string,
+): Promise<AIStatusResponse> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready");
+  const res = await fetch(`${base}/ai/download/pause`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model_id: modelId }),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return (await res.json()) as AIStatusResponse;
+}
+
+export async function cancelAIModelDownload(
+  engine: EngineStatus,
+  modelId: string,
+): Promise<AIStatusResponse> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready");
+  const res = await fetch(`${base}/ai/download/cancel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model_id: modelId }),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return (await res.json()) as AIStatusResponse;
+}
+
+export async function unloadAIModels(engine: EngineStatus): Promise<AIStatusResponse | null> {
+  const base = engineBaseUrl(engine);
+  if (!base) return null;
+  const res = await fetch(`${base}/ai/unload`, { method: "POST" });
+  if (!res.ok) return null;
+  return (await res.json()) as AIStatusResponse;
+}
+
+export async function deleteAIModel(
+  engine: EngineStatus,
+  modelId: string,
+): Promise<AIStatusResponse> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready");
+  const res = await fetch(`${base}/ai/delete_model`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model_id: modelId }),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return (await res.json()) as AIStatusResponse;
+}
+
+export async function saveGeminiApiKey(
+  engine: EngineStatus,
+  apiKey: string,
+): Promise<AIStatusResponse> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready");
+  const res = await fetch(`${base}/ai/gemini_key`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ api_key: apiKey }),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return (await res.json()) as AIStatusResponse;
+}
+
+export async function saveGeminiModel(
+  engine: EngineStatus,
+  model: string,
+): Promise<AIStatusResponse> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready");
+  const res = await fetch(`${base}/ai/gemini_model`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model }),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return (await res.json()) as AIStatusResponse;
+}
+
+export async function fetchGeminiModels(engine: EngineStatus): Promise<GeminiModelOption[]> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready");
+  const res = await fetch(`${base}/ai/gemini_models`);
+  if (!res.ok) throw new Error(await res.text());
+  const data = (await res.json()) as { models?: GeminiModelOption[] };
+  return data.models ?? [];
+}
+
+export async function fetchEngineHealth(engine: EngineStatus): Promise<EngineHealth | null> {
+  const base = engineBaseUrl(engine);
+  if (!base) return null;
+  const res = await fetch(`${base}/health`);
+  if (!res.ok) return null;
+  return (await res.json()) as EngineHealth;
+}
+
+export async function startBatchJob(
+  engine: EngineStatus,
+  payload: Record<string, unknown>,
+): Promise<BatchJobStatus> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready");
+  const res = await fetch(`${base}/batch/start`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return (await res.json()) as BatchJobStatus;
+}
+
+export async function cancelBatchJob(
+  engine: EngineStatus,
+  jobId: string,
+): Promise<BatchJobStatus> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready");
+  const res = await fetch(`${base}/batch/cancel/${encodeURIComponent(jobId)}`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return (await res.json()) as BatchJobStatus;
+}
+
+export async function requestAIAutoName(
+  engine: EngineStatus,
+  payload: {
+    path?: string;
+    image_b64?: string;
+    regions?: Array<{ id: string; x0: number; y0: number; x1: number; y1: number }>;
+    max_words?: number;
+    model_id?: string;
+    gemini_model?: string;
+  },
+): Promise<{
+  caption?: string;
+  suggested_name?: string;
+  items?: Record<string, { caption: string; name: string }>;
+}> {
+  const base = engineBaseUrl(engine);
+  if (!base) throw new Error("Python engine is not ready");
+  const res = await fetch(`${base}/ai/autoname`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return (await res.json()) as {
+    caption?: string;
+    suggested_name?: string;
+    items?: Record<string, { caption: string; name: string }>;
+  };
+}

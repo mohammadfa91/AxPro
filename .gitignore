@@ -1,0 +1,28 @@
+# Dependencies & build artifacts
+node_modules/
+dist/
+frontend/dist/
+frontend/node_modules/
+
+# Rust / Tauri
+src-tauri/target/
+*.exe
+*.msi
+
+# Python engine & local AI caches
+engine/.venv/
+engine/__pycache__/
+engine/**/__pycache__/
+engine/models/
+engine/ai_cache/
+*.onnx
+*.pyc
+*.pyo
+
+# Secrets, logs & OS/IDE
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db
+.vscode/

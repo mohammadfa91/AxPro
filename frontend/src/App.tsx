@@ -1,0 +1,2184 @@
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  AIDownloadInfo,
+  AIStatusResponse,
+  BackdropMode,
+  BatchJobStatus,
+  EngineStatus,
+  ExportFormatSpec,
+  ImageEntry,
+  ImageInfo,
+  LayoutMode,
+  MaskEditorState,
+  OverlayBox,
+  SeparatedItemMeta,
+  ToolSchema,
+} from "./api/axpro";
+import {
+  dataUrlByteSize,
+  engineBaseUrl,
+  entryToImageB64IfNeeded,
+  fetchAIStatus,
+  fetchExportFormats,
+  fetchImageInfo,
+  fetchTools,
+  getEngineStatus,
+  getLaunchTarget,
+  inspectDroppedPaths,
+  isTauriRuntime,
+  openPath,
+  parentDirOf,
+  pickFolder,
+  pickImageFiles,
+  requestExportSave,
+  resolveImageSrc,
+  transformEngineImage,
+} from "./api/axpro";
+import { BatchModal } from "./components/BatchModal";
+import { DiagnosticsModal } from "./components/DiagnosticsModal";
+import { EditStatusBar } from "./components/EditStatusBar";
+import { EditToolDock } from "./components/EditToolDock";
+import { EditToolOptionsBar } from "./components/EditToolOptionsBar";
+import { Filmstrip } from "./components/Filmstrip";
+import { ItemInspectorModal } from "./components/ItemInspectorModal";
+import type { MaskCanvasHandle } from "./components/MaskCanvasLayer";
+import { NewImageModal, type NewCanvasFill } from "./components/NewImageModal";
+import { SaveAsModal } from "./components/SaveAsModal";
+import { StudioPanel } from "./components/StudioPanel";
+import { TitleBar } from "./components/TitleBar";
+import { TopToolbar } from "./components/TopToolbar";
+import { UnsavedChangesModal } from "./components/UnsavedChangesModal";
+import type { CropSelection, ViewportTransform } from "./components/ViewerPane";
+import { ViewerPane } from "./components/ViewerPane";
+import {
+  applyEditRedo,
+  applyEditUndo,
+  buildCompositedEntry,
+  cancelFloatingSelection,
+  clearSelectionPixels,
+  commitFloatingSelection,
+  createEditSessionFromSrc,
+  createPastedFloatingSession,
+  cropSessionToSelection,
+  exportSessionPngDataUrl,
+  extractSelectionCanvas,
+} from "./editor/composite";
+import { invertSelection } from "./editor/paint";
+import type { EditLiveTelemetry, EditSession, EditToolId, EditToolSettings } from "./editor/types";
+
+interface PaneState {
+  entry: ImageEntry | null;
+  files: ImageEntry[];
+  history: ImageEntry[];
+  historyIndex: number;
+  savedHistoryIndex: number;
+  editSession: EditSession | null;
+  overlays: OverlayBox[];
+  previewDataUrl: string | null;
+  separatedItems: SeparatedItemMeta[];
+  customNames: Record<string, string>;
+  transform: ViewportTransform;
+  naturalSize: { width: number; height: number } | null;
+}
+
+const DEFAULT_TRANSFORM: ViewportTransform = {
+  zoom: 1,
+  panX: 0,
+  panY: 0,
+  fitMode: true,
+};
+
+const DEFAULT_EDIT_TOOL_SETTINGS: EditToolSettings = {
+  tool: "hand",
+  primaryColor: "#000000",
+  secondaryColor: "#ffffff",
+  brushSize: 16,
+  hardness: 80,
+  opacity: 100,
+  tolerance: 28,
+  antialiased: true,
+};
+
+const EDIT_TOOL_SHORTCUTS: Record<string, EditToolId> = {
+  h: "hand",
+  v: "move",
+  m: "select_rect",
+  l: "select_lasso",
+  w: "wand",
+  u: "brush",
+  p: "pencil",
+  n: "eraser",
+  g: "bucket",
+  i: "eyedropper",
+};
+
+function makeEmptyPane(): PaneState {
+  return {
+    entry: null,
+    files: [],
+    history: [],
+    historyIndex: -1,
+    savedHistoryIndex: 0,
+    editSession: null,
+    overlays: [],
+    previewDataUrl: null,
+    separatedItems: [],
+    customNames: {},
+    transform: { ...DEFAULT_TRANSFORM },
+    naturalSize: null,
+  };
+}
+
+const EMPTY_PANES = (): PaneState[] => Array.from({ length: 6 }, makeEmptyPane);
+
+const PANE_LABELS = ["A", "B", "C", "D", "E", "F"];
+
+const BACKDROP_ORDER: BackdropMode[] = [
+  "checker-dark",
+  "checker-light",
+  "solid-black",
+  "solid-white",
+];
+
+function visiblePaneCount(layout: LayoutMode): number {
+  if (layout === "1") return 1;
+  if (layout === "2h" || layout === "2v") return 2;
+  if (layout === "4") return 4;
+  return 6;
+}
+
+function isTypingInField(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  if (tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (tag === "INPUT") {
+    const inputType = (target as HTMLInputElement).type.toLowerCase();
+    return !["checkbox", "radio", "range", "button", "submit", "reset"].includes(inputType);
+  }
+  return false;
+}
+
+function paneIndexAtPosition(pos: { x: number; y: number }): number | null {
+  const panesEls = document.querySelectorAll<HTMLElement>("[data-pane-index]");
+  if (panesEls.length === 0) return null;
+
+  const dpr = window.devicePixelRatio || 1;
+  const candidates =
+    dpr !== 1
+      ? [
+          { x: pos.x / dpr, y: pos.y / dpr },
+          { x: pos.x, y: pos.y },
+        ]
+      : [{ x: pos.x, y: pos.y }];
+
+  for (const pt of candidates) {
+    for (const el of panesEls) {
+      const rect = el.getBoundingClientRect();
+      if (pt.x >= rect.left && pt.x <= rect.right && pt.y >= rect.top && pt.y <= rect.bottom) {
+        const raw = Number(el.dataset.paneIndex);
+        return Number.isFinite(raw) ? raw : null;
+      }
+    }
+  }
+  return null;
+}
+
+export default function App() {
+  const [panes, setPanes] = useState<PaneState[]>(EMPTY_PANES);
+  const [activePaneIndex, setActivePaneIndex] = useState(0);
+  const [layout, setLayout] = useState<LayoutMode>("1");
+  const [syncPanZoom, setSyncPanZoom] = useState(true);
+  const [curtainMode, setCurtainMode] = useState(false);
+
+  const [engine, setEngine] = useState<EngineStatus>({
+    ready: false,
+    port: null,
+    error: null,
+  });
+  const [exportFormats, setExportFormats] = useState<ExportFormatSpec[]>([]);
+  const [tools, setTools] = useState<ToolSchema[]>([]);
+  const [pluginErrors, setPluginErrors] = useState<Record<string, string>>({});
+  const [pluginsDir, setPluginsDir] = useState<string>("");
+  const [aiStatus, setAiStatus] = useState<AIStatusResponse | null>(null);
+  const [aiDownloadProgress, setAiDownloadProgress] = useState<Record<string, number>>({});
+  const [captionModelId, setCaptionModelId] = useState<string>("florence-2-base");
+  const captionModels = useMemo(
+    () => (aiStatus?.models ?? []).filter((m) => m.category === "caption"),
+    [aiStatus],
+  );
+  const [imageInfo, setImageInfo] = useState<ImageInfo | null>(null);
+  const [backdrop, setBackdrop] = useState<BackdropMode>("checker-dark");
+  const [newModalOpen, setNewModalOpen] = useState(false);
+  const [pendingUnsaved, setPendingUnsaved] = useState<
+    { kind: "pane"; paneIndex: number } | { kind: "app"; dirtyIndices: number[] } | null
+  >(null);
+  const continueAfterSaveRef = useRef<
+    { kind: "pane"; paneIndex: number } | { kind: "app"; dirtyIndices: number[] } | null
+  >(null);
+  const allowCloseOnceRef = useRef(false);
+  const [studioOpen, setStudioOpen] = useState(false);
+  const [studioBusy, setStudioBusy] = useState(false);
+  const [editToolSettings, setEditToolSettings] = useState<EditToolSettings>(
+    DEFAULT_EDIT_TOOL_SETTINGS,
+  );
+  const [spacePanning, setSpacePanning] = useState(false);
+  const [cropActive, setCropActive] = useState(false);
+  const [cropRect, setCropRect] = useState<CropSelection | null>(null);
+  const [maskEditor, setMaskEditor] = useState<MaskEditorState>({
+    active: false,
+    mode: "erase",
+    brushSize: 28,
+    hardness: 75,
+  });
+  const [canUndoMaskStroke, setCanUndoMaskStroke] = useState(false);
+  const maskCanvasRef = useRef<MaskCanvasHandle | null>(null);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [copySuccess, setCopySuccess] = useState(false);
+  const [saveSuccess, setSaveSuccess] = useState(false);
+  const lastCopiedRegionRef = useRef<{
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    canvasW: number;
+    canvasH: number;
+  } | null>(null);
+
+  const [saveModalOpen, setSaveModalOpen] = useState(false);
+  const [saveSuggestSame, setSaveSuggestSame] = useState(false);
+  const [batchModalOpen, setBatchModalOpen] = useState(false);
+  const [activeBatchJob, setActiveBatchJob] = useState<BatchJobStatus | null>(null);
+  const [helpModalOpen, setHelpModalOpen] = useState(false);
+  const [inspectIdx, setInspectIdx] = useState<number | null>(null);
+  const [inspectFormat, setInspectFormat] = useState("png");
+  const [inspectQuality, setInspectQuality] = useState(92);
+
+  const activePane = panes[activePaneIndex] ?? panes[0];
+  const activeEntry = activePane.entry;
+  const activePaneFiles = activePane.files;
+  const activeEffectiveEntry = useMemo(() => {
+    if (!activeEntry) return null;
+    if (
+      activePane.editSession &&
+      (activePane.editSession.dirty || activePane.editSession.diskOverwritten)
+    ) {
+      return buildCompositedEntry(activeEntry, activePane.editSession);
+    }
+    return activeEntry;
+  }, [activeEntry, activePane.editSession]);
+  const activePaneIndexRef = useRef(activePaneIndex);
+  activePaneIndexRef.current = activePaneIndex;
+  const panesRef = useRef(panes);
+  panesRef.current = panes;
+  const hydratingRef = useRef<Set<string>>(new Set());
+
+  const isPaneDirty = (pane: PaneState): boolean =>
+    Boolean(pane.entry && (pane.editSession?.dirty || pane.historyIndex !== pane.savedHistoryIndex));
+
+  const findEntryIndexInPane = (pane: PaneState): number => {
+    if (!pane.entry || pane.files.length === 0) return -1;
+    const targetPath = pane.entry.originPath ?? pane.entry.path;
+    return pane.files.findIndex((f) => f.path === targetPath);
+  };
+
+  const canCurtain = Boolean(panes[0].entry && panes[1].entry);
+
+  const revokeEntryUrls = (entries: ImageEntry[], keep?: string) => {
+    for (const e of entries) {
+      if (e.objectUrl && e.objectUrl.startsWith("blob:") && e.objectUrl !== keep) {
+        URL.revokeObjectURL(e.objectUrl);
+      }
+    }
+  };
+
+  const setPaneEntry = useCallback(
+    (paneIdx: number, entry: ImageEntry | null, nextFiles?: ImageEntry[]) => {
+      setCropActive(false);
+      setCropRect(null);
+      setPanes((prev) =>
+        prev.map((pane, idx) => {
+          if (idx !== paneIdx) return pane;
+          revokeEntryUrls(pane.history, entry?.objectUrl);
+          return {
+            entry,
+            files: entry === null ? [] : (nextFiles ?? pane.files),
+            history: entry ? [entry] : [],
+            historyIndex: entry ? 0 : -1,
+            savedHistoryIndex: 0,
+            editSession: null,
+            overlays: [],
+            previewDataUrl: null,
+            separatedItems: [],
+            customNames: {},
+            transform: { ...DEFAULT_TRANSFORM },
+            naturalSize: null,
+          };
+        }),
+      );
+    },
+    [],
+  );
+
+  const pushPaneEdit = useCallback(
+    (paneIdx: number, dataUrl: string, _label: string) => {
+      setCropActive(false);
+      setCropRect(null);
+      setPanes((prev) =>
+        prev.map((pane, idx) => {
+          if (idx !== paneIdx || !pane.entry) return pane;
+          const baseEntry = pane.history[0] ?? pane.entry;
+          const nextEntry: ImageEntry = {
+            path: `edit://${Date.now()}.png`,
+            name: baseEntry.name,
+            ext: "png",
+            size_bytes: dataUrlByteSize(dataUrl),
+            browser_native: true,
+            objectUrl: dataUrl,
+            originPath: baseEntry.originPath ?? (baseEntry.objectUrl ? undefined : baseEntry.path),
+          };
+          const kept = pane.history.slice(0, pane.historyIndex + 1);
+          const nextHistory = [...kept, nextEntry];
+          return {
+            ...pane,
+            entry: nextEntry,
+            history: nextHistory,
+            historyIndex: nextHistory.length - 1,
+            editSession: null,
+            overlays: [],
+            previewDataUrl: null,
+            separatedItems: [],
+          };
+        }),
+      );
+      if (studioOpen) {
+        void createEditSessionFromSrc(dataUrl, `edit-sync-${Date.now()}`)
+          .then((sess) => {
+            const dirtySess: EditSession = { ...sess, dirty: true };
+            setPanes((prev) =>
+              prev.map((p, i) =>
+                i === paneIdx && p.entry?.objectUrl === dataUrl
+                  ? { ...p, editSession: dirtySess }
+                  : p,
+              ),
+            );
+          })
+          .catch(() => {});
+      }
+    },
+    [studioOpen],
+  );
+
+  const handleExitPreview = useCallback((paneIdx?: number) => {
+    const target = paneIdx ?? activePaneIndex;
+    setPanes((prev) =>
+      prev.map((p, i) =>
+        i === target
+          ? { ...p, overlays: [], previewDataUrl: null, separatedItems: [] }
+          : p,
+      ),
+    );
+  }, [activePaneIndex]);
+
+  const handleUndo = useCallback(() => {
+    setCropActive(false);
+    setPanes((prev) =>
+      prev.map((pane, idx) => {
+        if (idx !== activePaneIndex) return pane;
+        if (
+          pane.editSession &&
+          (pane.editSession.undoStack.length > 0 || Boolean(pane.editSession.floating))
+        ) {
+          return { ...pane, editSession: applyEditUndo(pane.editSession), overlays: [] };
+        }
+        if (pane.historyIndex <= 0) return pane;
+        const nextIdx = pane.historyIndex - 1;
+        return {
+          ...pane,
+          entry: pane.history[nextIdx],
+          historyIndex: nextIdx,
+          editSession: null,
+          overlays: [],
+        };
+      }),
+    );
+  }, [activePaneIndex]);
+
+  const handleRedo = useCallback(() => {
+    setCropActive(false);
+    setPanes((prev) =>
+      prev.map((pane, idx) => {
+        if (idx !== activePaneIndex) return pane;
+        if (pane.editSession && pane.editSession.redoStack.length > 0) {
+          return { ...pane, editSession: applyEditRedo(pane.editSession), overlays: [] };
+        }
+        if (pane.historyIndex >= pane.history.length - 1) return pane;
+        const nextIdx = pane.historyIndex + 1;
+        return {
+          ...pane,
+          entry: pane.history[nextIdx],
+          historyIndex: nextIdx,
+          editSession: null,
+          overlays: [],
+        };
+      }),
+    );
+  }, [activePaneIndex]);
+
+  const handleResetEdits = useCallback(() => {
+    setCropActive(false);
+    setPanes((prev) =>
+      prev.map((pane, idx) => {
+        if (idx !== activePaneIndex || pane.history.length === 0) return pane;
+        return {
+          ...pane,
+          entry: pane.history[0],
+          historyIndex: 0,
+          editSession: null,
+          overlays: [],
+        };
+      }),
+    );
+  }, [activePaneIndex]);
+
+  const populateMultipleEntries = useCallback((entries: ImageEntry[]) => {
+    if (entries.length === 0) return;
+    const capped = entries.slice(0, 6);
+    setCropActive(false);
+    setCropRect(null);
+    setPanes((prev) =>
+      prev.map((pane, idx) => {
+        if (idx < capped.length) {
+          revokeEntryUrls(pane.history);
+          return {
+            ...makeEmptyPane(),
+            entry: capped[idx],
+            files: [capped[idx]],
+            history: [capped[idx]],
+            historyIndex: 0,
+          };
+        }
+        return pane;
+      }),
+    );
+    if (capped.length === 2) setLayout((cur) => (cur === "1" ? "2h" : cur));
+    else if (capped.length >= 3 && capped.length <= 4) setLayout((cur) => (cur === "6" ? cur : "4"));
+    else if (capped.length >= 5) setLayout("6");
+    setActivePaneIndex(0);
+    setCurtainMode(false);
+
+    // Populate each pane's own folder list cleanly in the background.
+    capped.forEach((item, idx) => {
+      if (item.objectUrl) return;
+      void openPath(item.path)
+        .then((listing) => {
+          setPanes((prev) =>
+            prev.map((pane, pIdx) => {
+              if (pIdx !== idx) return pane;
+              const basePath = pane.history[0]?.path ?? pane.entry?.path;
+              if (basePath !== item.path) return pane;
+              return { ...pane, files: listing.files };
+            }),
+          );
+        })
+        .catch(() => {});
+    });
+  }, []);
+
+  const loadTargetPath = useCallback(
+    async (path: string, targetPaneIdx?: number) => {
+      try {
+        const listing = await openPath(path);
+        const chosen =
+          listing.files.find((f) => f.path === listing.active_file) ??
+          listing.files[0] ??
+          null;
+        setPaneEntry(targetPaneIdx ?? activePaneIndex, chosen, listing.files);
+      } catch (err) {
+        console.error("Failed to open path:", err);
+      }
+    },
+    [activePaneIndex, setPaneEntry],
+  );
+
+  const loadTargetPathRef = useRef(loadTargetPath);
+  loadTargetPathRef.current = loadTargetPath;
+
+  // Initial launch path + Engine status + Drag-and-drop (run once on mount)
+  useEffect(() => {
+    let unlistenEngine: (() => void) | undefined;
+    let unlistenDrop: (() => void) | undefined;
+    let unlistenClose: (() => void) | undefined;
+
+    (async () => {
+      const status = await getEngineStatus();
+      setEngine(status);
+
+      const launch = await getLaunchTarget();
+      if (launch) {
+        const initial =
+          launch.files.find((f) => f.path === launch.active_file) ??
+          launch.files[0] ??
+          null;
+        setPaneEntry(0, initial, launch.files);
+      }
+
+      if (isTauriRuntime()) {
+        unlistenClose = await getCurrentWindow().onCloseRequested((event) => {
+          if (allowCloseOnceRef.current) return;
+          const dirtyIndices = panesRef.current
+            .map((p, i) => (isPaneDirty(p) ? i : -1))
+            .filter((i) => i >= 0);
+          if (dirtyIndices.length > 0) {
+            event.preventDefault();
+            setActivePaneIndex(dirtyIndices[0]);
+            setPendingUnsaved({ kind: "app", dirtyIndices });
+          }
+        });
+        unlistenEngine = await listen<EngineStatus>("axpro://engine-status", (event) => {
+          setEngine(event.payload);
+        });
+        unlistenDrop = await getCurrentWebview().onDragDropEvent(async (event) => {
+          if (event.payload.type === "enter" || event.payload.type === "over") {
+            setIsDraggingOver(true);
+            const hovered = paneIndexAtPosition(event.payload.position);
+            if (hovered !== null) {
+              setActivePaneIndex(hovered);
+            }
+          } else if (event.payload.type === "leave") {
+            setIsDraggingOver(false);
+          } else if (event.payload.type === "drop") {
+            setIsDraggingOver(false);
+            const hovered = paneIndexAtPosition(event.payload.position);
+            const targetIdx = hovered ?? activePaneIndexRef.current;
+            if (hovered !== null) {
+              setActivePaneIndex(hovered);
+            }
+            const dropped = event.payload.paths ?? [];
+            if (dropped.length > 1) {
+              const entries = await inspectDroppedPaths(dropped);
+              if (entries.length > 1) {
+                populateMultipleEntries(entries);
+                return;
+              }
+            }
+            const first = dropped[0];
+            if (first) {
+              void loadTargetPathRef.current(first, targetIdx);
+            }
+          }
+        });
+      }
+    })();
+
+    return () => {
+      unlistenEngine?.();
+      unlistenDrop?.();
+      unlistenClose?.();
+    };
+  }, [populateMultipleEntries, setPaneEntry]);
+
+  // Browser-mode beforeunload guard when unsaved edits exist
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (allowCloseOnceRef.current) return;
+      if (panesRef.current.some(isPaneDirty)) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
+  // Fetch supported export formats, tools, and subscribe to plugin hot-reload events
+  useEffect(() => {
+    if (!engine.ready || engine.port == null) return;
+    fetchExportFormats(engine)
+      .then((fmts) => setExportFormats(fmts))
+      .catch(() => {});
+
+    const refreshTools = () => {
+      fetchTools(engine)
+        .then((res) => {
+          if (!res) return;
+          setTools(res.tools);
+          setPluginErrors(res.plugin_errors);
+          setPluginsDir(res.plugins_dir);
+        })
+        .catch(() => {});
+    };
+    const refreshAI = () => {
+      fetchAIStatus(engine)
+        .then((st) => {
+          if (st) setAiStatus(st);
+        })
+        .catch(() => {});
+    };
+    refreshTools();
+    refreshAI();
+
+    const ws = new WebSocket(`ws://127.0.0.1:${engine.port}/ws/events`);
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data) as {
+          type?: string;
+          model_id?: string;
+          status?: AIDownloadInfo["status"];
+          active?: boolean;
+          progress?: number;
+          downloaded_bytes?: number;
+          total_bytes?: number;
+          stage?: string;
+          error?: string | null;
+        };
+        if (msg.type === "plugins_updated") {
+          refreshTools();
+        } else if (msg.type === "ai_status_updated") {
+          refreshAI();
+        } else if (msg.type === "batch_progress") {
+          setActiveBatchJob(msg as unknown as BatchJobStatus);
+        } else if (msg.type === "ai_download_progress" && msg.model_id) {
+          if (typeof msg.progress === "number") {
+            setAiDownloadProgress((prev) => ({ ...prev, [msg.model_id!]: msg.progress! }));
+          }
+          const dlUpdate: AIDownloadInfo = {
+            status: msg.status,
+            active: msg.active,
+            progress: msg.progress,
+            downloaded_bytes: msg.downloaded_bytes,
+            total_bytes: msg.total_bytes,
+            stage: msg.stage,
+            error: msg.error ?? null,
+          };
+          setAiStatus((prev) => {
+            if (!prev) return prev;
+            if (msg.model_id === "__runtime__") {
+              return {
+                ...prev,
+                runtime_installing: Boolean(msg.active),
+                runtime_error: msg.error ?? null,
+                runtime_download: dlUpdate,
+              };
+            }
+            return {
+              ...prev,
+              models: prev.models.map((m) =>
+                m.id !== msg.model_id ? m : { ...m, download: dlUpdate },
+              ),
+            };
+          });
+        }
+      } catch {
+        // ignore malformed message
+      }
+    };
+    return () => {
+      ws.close();
+    };
+  }, [engine]);
+
+  // Update window title
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const title = activeEntry ? `${activeEntry.name} — AxPro` : "AxPro";
+    void getCurrentWindow().setTitle(title);
+  }, [activeEntry]);
+
+  // Fetch active image metadata
+  useEffect(() => {
+    let cancelled = false;
+    setImageInfo(null);
+    if (!activeEntry || !engine.ready || activeEntry.objectUrl) return;
+    fetchImageInfo(activeEntry, engine)
+      .then((info) => {
+        if (!cancelled) setImageInfo(info);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeEntry, engine]);
+
+  const handleOpenFiles = useCallback(
+    async (targetPaneIdx?: number) => {
+      if (!isTauriRuntime()) return;
+      const paneIdx = targetPaneIdx ?? activePaneIndex;
+      setActivePaneIndex(paneIdx);
+      const picked = await pickImageFiles();
+      if (picked.length === 1) {
+        await loadTargetPath(picked[0].path, paneIdx);
+      } else if (picked.length > 1) {
+        populateMultipleEntries(picked);
+      }
+    },
+    [loadTargetPath, activePaneIndex, populateMultipleEntries],
+  );
+
+  const handleOpenFolder = useCallback(
+    async (targetPaneIdx?: number) => {
+      if (!isTauriRuntime()) return;
+      const paneIdx = targetPaneIdx ?? activePaneIndex;
+      setActivePaneIndex(paneIdx);
+      const picked = await pickFolder();
+      if (picked) await loadTargetPath(picked, paneIdx);
+    },
+    [loadTargetPath, activePaneIndex],
+  );
+
+  const stepPaneFile = useCallback(
+    (paneIdx: number, delta: number) => {
+      const pane = panes[paneIdx];
+      if (!pane || pane.files.length === 0) return;
+      const idx = findEntryIndexInPane(pane);
+      if (idx < 0) return;
+      const nextIdx = idx + delta;
+      if (nextIdx < 0 || nextIdx >= pane.files.length) return;
+      setPaneEntry(paneIdx, pane.files[nextIdx]);
+    },
+    [panes, setPaneEntry],
+  );
+
+  const handlePrev = useCallback(() => {
+    stepPaneFile(activePaneIndex, -1);
+  }, [activePaneIndex, stepPaneFile]);
+
+  const handleNext = useCallback(() => {
+    stepPaneFile(activePaneIndex, 1);
+  }, [activePaneIndex, stepPaneFile]);
+
+  const handleCycleBackdrop = useCallback(() => {
+    setBackdrop((prev) => BACKDROP_ORDER[(BACKDROP_ORDER.indexOf(prev) + 1) % BACKDROP_ORDER.length]);
+  }, []);
+
+  const handlePaneTransform = useCallback(
+    (
+      paneIdx: number,
+      next: ViewportTransform,
+      delta?: { zoomRatio: number; dPanX: number; dPanY: number },
+    ) => {
+      setPanes((prev) =>
+        prev.map((pane, idx) => {
+          if (idx === paneIdx) {
+            return { ...pane, transform: next };
+          }
+          if (!syncPanZoom || layout === "1" || !pane.entry) return pane;
+
+          if (next.fitMode) {
+            return {
+              ...pane,
+              transform: { ...pane.transform, panX: 0, panY: 0, fitMode: true },
+            };
+          }
+          if (delta) {
+            return {
+              ...pane,
+              transform: {
+                zoom: Math.min(32, Math.max(0.04, pane.transform.zoom * delta.zoomRatio)),
+                panX: pane.transform.panX + delta.dPanX,
+                panY: pane.transform.panY + delta.dPanY,
+                fitMode: false,
+              },
+            };
+          }
+          return {
+            ...pane,
+            transform: { ...next },
+          };
+        }),
+      );
+    },
+    [syncPanZoom, layout],
+  );
+
+  const applyZoomFactor = useCallback(
+    (factor: number | "actual" | "fit") => {
+      setPanes((prev) =>
+        prev.map((pane, idx) => {
+          const shouldApply = idx === activePaneIndex || (syncPanZoom && layout !== "1" && pane.entry);
+          if (!shouldApply) return pane;
+          if (factor === "fit") {
+            return { ...pane, transform: { ...pane.transform, panX: 0, panY: 0, fitMode: true } };
+          }
+          if (factor === "actual") {
+            return { ...pane, transform: { zoom: 1, panX: 0, panY: 0, fitMode: false } };
+          }
+          return {
+            ...pane,
+            transform: {
+              ...pane.transform,
+              zoom: Math.min(32, Math.max(0.04, pane.transform.zoom * factor)),
+              fitMode: false,
+            },
+          };
+        }),
+      );
+    },
+    [activePaneIndex, syncPanZoom, layout],
+  );
+
+  const finalizePendingCloseAfterSave = useCallback(
+    (savedPaneIdx: number) => {
+      const pendingClose = continueAfterSaveRef.current;
+      continueAfterSaveRef.current = null;
+      if (!pendingClose) return true;
+      if (pendingClose.kind === "pane") {
+        setPaneEntry(pendingClose.paneIndex, null);
+        return true;
+      }
+      const remaining = pendingClose.dirtyIndices.filter((i) => i !== savedPaneIdx);
+      if (remaining.length === 0) {
+        allowCloseOnceRef.current = true;
+        void getCurrentWindow().close();
+      } else {
+        setActivePaneIndex(remaining[0]);
+        setPendingUnsaved({ kind: "app", dirtyIndices: remaining });
+      }
+      return true;
+    },
+    [setPaneEntry],
+  );
+
+  const handleSavePane = useCallback(
+    async (paneIdx: number) => {
+      const pane = panes[paneIdx];
+      if (!pane?.entry) return;
+      const effectiveEntry =
+        pane.editSession && (pane.editSession.dirty || pane.editSession.diskOverwritten)
+          ? buildCompositedEntry(pane.entry, pane.editSession)
+          : pane.entry;
+      const diskTarget =
+        effectiveEntry.originPath ?? (effectiveEntry.objectUrl ? undefined : effectiveEntry.path);
+      const isDiskPath = Boolean(
+        diskTarget &&
+          !diskTarget.startsWith("untitled://") &&
+          !diskTarget.startsWith("clipboard://") &&
+          !diskTarget.startsWith("item://") &&
+          !diskTarget.startsWith("edit://"),
+      );
+      const ext = (diskTarget?.split(".").pop() || effectiveEntry.ext || "").toLowerCase();
+      const matchedFmt = exportFormats.find((f) => f.extensions.includes(ext));
+
+      if (!isDiskPath || !matchedFmt || !engine.ready) {
+        setActivePaneIndex(paneIdx);
+        setSaveSuggestSame(true);
+        setSaveModalOpen(true);
+        return;
+      }
+
+      try {
+        const source = await entryToImageB64IfNeeded(effectiveEntry, engine);
+        await requestExportSave(engine, {
+          ...source,
+          output_path: diskTarget!,
+          format: matchedFmt.id,
+          quality: 92,
+          lossless: matchedFmt.supports_lossless,
+          matte_color: "#ffffff",
+          strip_metadata: false,
+        });
+        setPanes((prev) =>
+          prev.map((p, i) =>
+            i === paneIdx
+              ? {
+                  ...p,
+                  entry: p.entry
+                    ? {
+                        ...p.entry,
+                        originPath: diskTarget,
+                        objectUrl: effectiveEntry.objectUrl ?? p.entry.objectUrl,
+                      }
+                    : p.entry,
+                  savedHistoryIndex: p.historyIndex,
+                  editSession: p.editSession
+                    ? { ...p.editSession, dirty: false, diskOverwritten: true }
+                    : null,
+                }
+              : p,
+          ),
+        );
+        setSaveSuccess(true);
+        setTimeout(() => setSaveSuccess(false), 1400);
+        finalizePendingCloseAfterSave(paneIdx);
+      } catch {
+        setActivePaneIndex(paneIdx);
+        setSaveSuggestSame(true);
+        setSaveModalOpen(true);
+      }
+    },
+    [engine, exportFormats, finalizePendingCloseAfterSave, panes],
+  );
+
+  const handleCopyImage = useCallback(
+    async (cutSelection = false) => {
+      try {
+        let copyCanvas: HTMLCanvasElement;
+        if (studioOpen && activePane.editSession) {
+          const sess = activePane.editSession;
+          const extracted = extractSelectionCanvas(sess, false);
+          copyCanvas = extracted.canvas;
+          lastCopiedRegionRef.current = extracted.hadSelection
+            ? {
+                x: extracted.bounds.x,
+                y: extracted.bounds.y,
+                w: extracted.bounds.w,
+                h: extracted.bounds.h,
+                canvasW: sess.width,
+                canvasH: sess.height,
+              }
+            : null;
+          if (cutSelection && sess.selection) {
+            const targetIdx = activePaneIndex;
+            const next = clearSelectionPixels(sess);
+            setPanes((prev) =>
+              prev.map((p, i) => (i === targetIdx ? { ...p, editSession: next } : p)),
+            );
+          }
+        } else {
+          if (!activeEffectiveEntry) return;
+          const src = resolveImageSrc(activeEffectiveEntry, engine);
+          if (!src) return;
+          const img = new Image();
+          img.crossOrigin = "anonymous";
+          await new Promise<void>((resolve, reject) => {
+            img.onload = () => resolve();
+            img.onerror = () => reject(new Error("Image load failed"));
+            img.src = src;
+          });
+          copyCanvas = document.createElement("canvas");
+          copyCanvas.width = img.naturalWidth;
+          copyCanvas.height = img.naturalHeight;
+          const ctx = copyCanvas.getContext("2d");
+          if (!ctx) return;
+          ctx.drawImage(img, 0, 0);
+          lastCopiedRegionRef.current = null;
+        }
+
+        const blob = await new Promise<Blob | null>((resolve) =>
+          copyCanvas.toBlob(resolve, "image/png"),
+        );
+        if (blob && navigator.clipboard && "write" in navigator.clipboard) {
+          await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+          setCopySuccess(true);
+          setTimeout(() => setCopySuccess(false), 1400);
+        }
+      } catch (err) {
+        console.error("Copy RGBA failed:", err);
+      }
+    },
+    [activeEffectiveEntry, activePane.editSession, activePaneIndex, engine, studioOpen],
+  );
+
+  const handleLayoutChange = useCallback(
+    (nextLayout: LayoutMode) => {
+      setLayout(nextLayout);
+      setCurtainMode(false);
+      const count = visiblePaneCount(nextLayout);
+      if (activePaneIndex >= count) setActivePaneIndex(0);
+    },
+    [activePaneIndex],
+  );
+
+  const handleToggleCurtain = useCallback(() => {
+    if (!canCurtain) return;
+    setCurtainMode((v) => {
+      const next = !v;
+      if (next) {
+        setLayout("1");
+        setActivePaneIndex(0);
+      }
+      return next;
+    });
+  }, [canCurtain]);
+
+  const handleToggleSync = useCallback(() => {
+    setSyncPanZoom((prev) => {
+      const next = !prev;
+      if (next) {
+        setPanes((curPanes) =>
+          curPanes.map((pane) => ({
+            ...pane,
+            transform: { ...pane.transform, panX: 0, panY: 0, fitMode: true },
+          })),
+        );
+      }
+      return next;
+    });
+  }, []);
+
+  const handleTransform = useCallback(
+    async (opts: { rotate_deg?: number; flip?: "h" | "v"; crop?: CropSelection }) => {
+      if (!activeEffectiveEntry || !engine.ready) return;
+      setStudioBusy(true);
+      try {
+        const src = await entryToImageB64IfNeeded(activeEffectiveEntry, engine);
+        const res = await transformEngineImage(engine, {
+          ...src,
+          ...opts,
+        });
+        pushPaneEdit(activePaneIndex, res.result_data_url, "Transform");
+      } catch (err) {
+        console.error("Transform failed:", err);
+      } finally {
+        setStudioBusy(false);
+      }
+    },
+    [activeEffectiveEntry, activePaneIndex, engine, pushPaneEdit],
+  );
+
+  const handleToggleCrop = useCallback(() => {
+    setCropActive((prev) => {
+      const next = !prev;
+      if (next && activePane.naturalSize) {
+        const { width, height } = activePane.naturalSize;
+        const padX = Math.round(width * 0.1);
+        const padY = Math.round(height * 0.1);
+        setCropRect({
+          x: padX,
+          y: padY,
+          w: Math.max(16, width - padX * 2),
+          h: Math.max(16, height - padY * 2),
+        });
+      } else {
+        setCropRect(null);
+      }
+      return next;
+    });
+  }, [activePane.naturalSize]);
+
+  const handleApplyCrop = useCallback(() => {
+    if (!cropRect) return;
+    void handleTransform({ crop: cropRect });
+  }, [cropRect, handleTransform]);
+
+  // Clipboard Paste (Ctrl+V) into active pane (as Layer when Edit Mode + image active)
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      if (saveModalOpen || isTypingInField(e.target)) return;
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of items) {
+        if (item.type.startsWith("image/")) {
+          const blob = item.getAsFile();
+          if (!blob) continue;
+          const url = URL.createObjectURL(blob);
+          const ext = item.type.split("/")[1] || "png";
+          if (studioOpen && activePane.editSession && activeEntry) {
+            const targetIdx = activePaneIndex;
+            const sess = activePane.editSession;
+            const copied = lastCopiedRegionRef.current;
+            const targetPlacement =
+              copied && copied.canvasW === sess.width && copied.canvasH === sess.height
+                ? { x: copied.x, y: copied.y, expectedW: copied.w, expectedH: copied.h }
+                : null;
+            void createPastedFloatingSession(sess, url, "Pasted Layer", targetPlacement)
+              .then((nextSess) => {
+                setPanes((prev) =>
+                  prev.map((p, i) => (i === targetIdx ? { ...p, editSession: nextSess } : p)),
+                );
+                // Switch straight into Move mode so pasted region is highlighted with transform handles
+                setEditToolSettings((prev) => ({ ...prev, tool: "move" }));
+                setCropActive(false);
+                setCropRect(null);
+              })
+              .finally(() => URL.revokeObjectURL(url));
+          } else {
+            setPaneEntry(activePaneIndex, {
+              path: `clipboard://${Date.now()}.${ext}`,
+              name: `Clipboard.${ext}`,
+              ext,
+              size_bytes: blob.size,
+              browser_native: true,
+              objectUrl: url,
+            });
+          }
+          break;
+        }
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [activePaneIndex, activePane.editSession, activeEntry, saveModalOpen, setPaneEntry, studioOpen]);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (pendingUnsaved) {
+        if (e.key === "Escape") setPendingUnsaved(null);
+        return;
+      }
+      if (inspectIdx !== null) {
+        if (e.key === "Escape") setInspectIdx(null);
+        return;
+      }
+      if (batchModalOpen) {
+        if (e.key === "Escape") setBatchModalOpen(false);
+        return;
+      }
+      if (helpModalOpen) {
+        if (e.key === "Escape") setHelpModalOpen(false);
+        return;
+      }
+      if (newModalOpen) {
+        if (e.key === "Escape") setNewModalOpen(false);
+        return;
+      }
+      if (saveModalOpen) {
+        if (e.key === "Escape") setSaveModalOpen(false);
+        return;
+      }
+      if (e.key === "F1") {
+        e.preventDefault();
+        setHelpModalOpen((v) => !v);
+        return;
+      }
+
+      if (isTypingInField(e.target)) {
+        if (e.key === "Escape" && e.target instanceof HTMLElement) {
+          e.target.blur();
+        }
+        return;
+      }
+
+      if (
+        e.key === "Escape" &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey
+      ) {
+        let handled = false;
+        if (activePane.previewDataUrl !== null || activePane.overlays.length > 0) {
+          handleExitPreview(activePaneIndex);
+          handled = true;
+        }
+        if (cropActive) {
+          setCropActive(false);
+          setCropRect(null);
+          handled = true;
+        }
+        if (maskEditor.active) {
+          setMaskEditor((m) => ({ ...m, active: false }));
+          handled = true;
+        }
+        if (studioOpen && (activePane.editSession?.floating || activePane.editSession?.selection)) {
+          handleUpdateEditSession(
+            activePaneIndex,
+            commitFloatingSelection(activePane.editSession, true),
+          );
+          handled = true;
+        }
+        if (studioOpen && editToolSettings.tool !== "hand") {
+          setEditToolSettings((prev) => ({ ...prev, tool: "hand" }));
+          handled = true;
+        }
+        if (handled) {
+          e.preventDefault();
+          return;
+        }
+      }
+
+      if (
+        studioOpen &&
+        e.key === "Enter" &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        activePane.editSession?.floating
+      ) {
+        e.preventDefault();
+        handleUpdateEditSession(
+          activePaneIndex,
+          commitFloatingSelection(activePane.editSession, true),
+        );
+        return;
+      }
+
+      if (studioOpen && e.ctrlKey && e.key.toLowerCase() === "d") {
+        e.preventDefault();
+        if (activePane.editSession?.floating || activePane.editSession?.selection) {
+          handleUpdateEditSession(
+            activePaneIndex,
+            commitFloatingSelection(activePane.editSession, true),
+          );
+        }
+        return;
+      }
+
+      if (
+        studioOpen &&
+        e.key === "Delete" &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        activePane.editSession
+      ) {
+        e.preventDefault();
+        handleUpdateEditSession(activePaneIndex, clearSelectionPixels(activePane.editSession));
+        return;
+      }
+
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        void handleOpenFolder();
+        return;
+      }
+      if (
+        e.ctrlKey &&
+        e.shiftKey &&
+        !e.altKey &&
+        (e.key.toLowerCase() === "s" || e.code === "KeyS")
+      ) {
+        e.preventDefault();
+        if (activeEntry) {
+          setSaveSuggestSame(false);
+          setSaveModalOpen(true);
+        }
+        return;
+      }
+      if (
+        e.ctrlKey &&
+        !e.shiftKey &&
+        !e.altKey &&
+        (e.key.toLowerCase() === "s" || e.code === "KeyS")
+      ) {
+        e.preventDefault();
+        if (activeEntry) {
+          void handleSavePane(activePaneIndex);
+        }
+        return;
+      }
+      if (
+        e.ctrlKey &&
+        e.shiftKey &&
+        !e.altKey &&
+        (e.key.toLowerCase() === "x" || e.code === "KeyX")
+      ) {
+        e.preventDefault();
+        if (cropActive && cropRect) {
+          handleApplyCrop();
+        } else if (studioOpen && activePane.editSession) {
+          const settled = activePane.editSession.floating
+            ? commitFloatingSelection(activePane.editSession, false)
+            : activePane.editSession;
+          if (settled.selection) {
+            handleUpdateEditSession(activePaneIndex, cropSessionToSelection(settled));
+          }
+        }
+        return;
+      }
+      if (
+        studioOpen &&
+        e.ctrlKey &&
+        !e.shiftKey &&
+        !e.altKey &&
+        (e.key.toLowerCase() === "i" || e.code === "KeyI")
+      ) {
+        e.preventDefault();
+        if (activePane.editSession) {
+          const settled = activePane.editSession.floating
+            ? commitFloatingSelection(activePane.editSession, false)
+            : activePane.editSession;
+          handleUpdateEditSession(activePaneIndex, {
+            ...settled,
+            selection: invertSelection(settled.width, settled.height, settled.selection),
+            revision: settled.revision + 1,
+          });
+        }
+        return;
+      }
+      if (studioOpen && e.ctrlKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        if (activePane.editSession) {
+          const settled = activePane.editSession.floating
+            ? commitFloatingSelection(activePane.editSession, false)
+            : activePane.editSession;
+          handleUpdateEditSession(activePaneIndex, {
+            ...settled,
+            selection: {
+              width: settled.width,
+              height: settled.height,
+              bounds: { x: 0, y: 0, w: settled.width, h: settled.height },
+            },
+            revision: settled.revision + 1,
+          });
+        }
+        return;
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        void handleOpenFiles();
+        return;
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        setNewModalOpen(true);
+        return;
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === "z" && e.shiftKey) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        void handleOpenFiles();
+        return;
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setBatchModalOpen(true);
+        return;
+      }
+      if (e.ctrlKey && e.key.toLowerCase() === "c" && !window.getSelection()?.toString()) {
+        e.preventDefault();
+        void handleCopyImage(false);
+        return;
+      }
+      if (
+        studioOpen &&
+        e.ctrlKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "x" &&
+        activePane.editSession?.selection &&
+        !window.getSelection()?.toString()
+      ) {
+        e.preventDefault();
+        void handleCopyImage(true);
+        return;
+      }
+
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+
+      switch (e.key) {
+        case "ArrowLeft":
+          e.preventDefault();
+          handlePrev();
+          break;
+        case "ArrowRight":
+          e.preventDefault();
+          handleNext();
+          break;
+        case "+":
+        case "=":
+          e.preventDefault();
+          applyZoomFactor(1.2);
+          break;
+        case "-":
+          e.preventDefault();
+          applyZoomFactor(1 / 1.2);
+          break;
+        case "1":
+          e.preventDefault();
+          applyZoomFactor("actual");
+          break;
+        case "0":
+        case "f":
+        case "F":
+          e.preventDefault();
+          applyZoomFactor("fit");
+          break;
+        case "c":
+        case "C":
+          e.preventDefault();
+          handleCycleBackdrop();
+          break;
+        case "s":
+        case "S":
+          e.preventDefault();
+          handleToggleSync();
+          break;
+        case "b":
+        case "B":
+          e.preventDefault();
+          handleToggleCurtain();
+          break;
+        case "e":
+        case "E":
+          e.preventDefault();
+          setStudioOpen((v) => !v);
+          break;
+        default: {
+          if (studioOpen) {
+            const k = e.key.toLowerCase();
+            if (k === "x") {
+              e.preventDefault();
+              setEditToolSettings((prev) => ({
+                ...prev,
+                primaryColor: prev.secondaryColor,
+                secondaryColor: prev.primaryColor,
+              }));
+              break;
+            }
+            const nextTool = EDIT_TOOL_SHORTCUTS[k];
+            if (nextTool) {
+              e.preventDefault();
+              handleEditToolChange({ ...editToolSettings, tool: nextTool });
+            }
+          }
+          break;
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    inspectIdx,
+    batchModalOpen,
+    helpModalOpen,
+    newModalOpen,
+    pendingUnsaved,
+    saveModalOpen,
+    cropActive,
+    studioOpen,
+    editToolSettings,
+    maskEditor.active,
+    activeEntry,
+    activePane.editSession,
+    activePane.previewDataUrl,
+    activePane.overlays.length,
+    activePaneIndex,
+    handleExitPreview,
+    handleOpenFiles,
+    handleOpenFolder,
+    handleSavePane,
+    handleCopyImage,
+    handlePrev,
+    handleNext,
+    applyZoomFactor,
+    handleCycleBackdrop,
+    handleToggleCurtain,
+    handleToggleSync,
+    handleUndo,
+    handleRedo,
+    handleApplyCrop,
+    cropRect,
+  ]);
+
+  // Spacebar hold temporary pan in Edit Mode
+  useEffect(() => {
+    if (!studioOpen) {
+      setSpacePanning(false);
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === "Space" && !isTypingInField(e.target)) {
+        e.preventDefault();
+        setSpacePanning(true);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") setSpacePanning(false);
+    };
+    const onBlur = () => setSpacePanning(false);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [studioOpen]);
+
+  const handleUpdateEditSession = (paneIdx: number, next: EditSession) => {
+    setPanes((prev) => prev.map((p, i) => (i === paneIdx ? { ...p, editSession: next } : p)));
+  };
+
+  const handleEditToolChange = (next: EditToolSettings) => {
+    if (next.tool !== "move") {
+      // Baking floating transform cleanly when leaving Move tool (allows multi-drag & off-canvas moves prior)
+      setPanes((prev) =>
+        prev.map((p) =>
+          p.editSession?.floating
+            ? { ...p, editSession: commitFloatingSelection(p.editSession, false) }
+            : p,
+        ),
+      );
+    }
+    setEditToolSettings(next);
+    if (next.tool !== "hand") {
+      setCropActive(false);
+      setCropRect(null);
+      if (maskEditor.active) {
+        setMaskEditor((m) => ({ ...m, active: false }));
+      }
+    }
+  };
+
+  const handlePickColor = (hex: string, target: "primary" | "secondary") => {
+    setEditToolSettings((prev) =>
+      target === "secondary" ? { ...prev, secondaryColor: hex } : { ...prev, primaryColor: hex },
+    );
+  };
+
+  const telemetrySubscribersRef = useRef(new Set<(t: EditLiveTelemetry | null) => void>());
+  const emitEditTelemetry = useCallback((t: EditLiveTelemetry | null) => {
+    for (const fn of telemetrySubscribersRef.current) fn(t);
+  }, []);
+  const subscribeEditTelemetry = useCallback((fn: (t: EditLiveTelemetry | null) => void) => {
+    telemetrySubscribersRef.current.add(fn);
+    return () => {
+      telemetrySubscribersRef.current.delete(fn);
+    };
+  }, []);
+
+  const requestClearPane = (paneIdx: number) => {
+    const pane = panes[paneIdx];
+    if (!pane?.entry) return;
+    if (isPaneDirty(pane)) {
+      setActivePaneIndex(paneIdx);
+      setPendingUnsaved({ kind: "pane", paneIndex: paneIdx });
+      return;
+    }
+    setPaneEntry(paneIdx, null);
+  };
+
+  const handleCreateNewImage = (width: number, height: number, fill: NewCanvasFill) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (ctx && fill !== "transparent") {
+      ctx.fillStyle = fill === "black" ? "#000000" : "#ffffff";
+      ctx.fillRect(0, 0, width, height);
+    }
+    const dataUrl = canvas.toDataURL("image/png");
+    const entry: ImageEntry = {
+      path: `untitled://${Date.now()}.png`,
+      name: "Untitled.png",
+      ext: "png",
+      size_bytes: dataUrlByteSize(dataUrl),
+      browser_native: true,
+      objectUrl: dataUrl,
+    };
+    setPaneEntry(activePaneIndex, entry, [entry]);
+    setNewModalOpen(false);
+  };
+
+  const paneCount = visiblePaneCount(layout);
+
+  // Lazy Edit Session Hydration: all visible panes with images enter Edit Mode when studioOpen=true;
+  // clean (non-dirty) canvas sessions are freed automatically when returning to View Mode.
+  useEffect(() => {
+    if (!studioOpen) {
+      setPanes((prev) => {
+        const hasCleanSession = prev.some((p) => p.editSession && !p.editSession.dirty);
+        if (!hasCleanSession) return prev;
+        return prev.map((p) =>
+          p.editSession && !p.editSession.dirty ? { ...p, editSession: null } : p,
+        );
+      });
+      return;
+    }
+
+    for (let idx = 0; idx < paneCount; idx++) {
+      const pane = panes[idx];
+      if (!pane?.entry) continue;
+      if (pane.editSession && pane.editSession.sourceKey === pane.entry.path) continue;
+      if (pane.editSession?.dirty) continue;
+
+      const src = resolveImageSrc(pane.entry, engine);
+      if (!src) continue;
+      const sourceKey = pane.entry.path;
+      const lockKey = `${idx}:${sourceKey}`;
+      if (hydratingRef.current.has(lockKey)) continue;
+
+      hydratingRef.current.add(lockKey);
+      const targetIdx = idx;
+      const engineBase = engineBaseUrl(engine);
+      const fallbackSrc =
+        engineBase && !pane.entry.objectUrl
+          ? `${engineBase}/image/render?path=${encodeURIComponent(sourceKey)}`
+          : undefined;
+
+      void createEditSessionFromSrc(src, sourceKey, fallbackSrc)
+        .then((session) => {
+          setPanes((prev) =>
+            prev.map((p, pIdx) => {
+              if (
+                pIdx !== targetIdx ||
+                p.entry?.path !== sourceKey ||
+                p.editSession?.dirty ||
+                p.editSession?.sourceKey === sourceKey
+              ) {
+                return p;
+              }
+              return { ...p, editSession: session };
+            }),
+          );
+        })
+        .catch(() => {})
+        .finally(() => {
+          hydratingRef.current.delete(lockKey);
+        });
+    }
+  }, [studioOpen, paneCount, panes, engine]);
+  const gridClass =
+    layout === "1"
+      ? "grid-cols-1 grid-rows-1"
+      : layout === "2h"
+        ? "grid-cols-2 grid-rows-1"
+        : layout === "2v"
+          ? "grid-cols-1 grid-rows-2"
+          : layout === "4"
+            ? "grid-cols-2 grid-rows-2"
+            : "grid-cols-3 grid-rows-2";
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-neutral-950 text-neutral-100 overflow-hidden">
+      <TitleBar
+        activeEntry={activeEntry}
+        engine={engine}
+        studioOpen={studioOpen}
+        curtainMode={curtainMode}
+        isDirty={isPaneDirty(activePane)}
+      />
+      <TopToolbar
+        activeEntry={activeEntry}
+        imageInfo={imageInfo}
+        naturalSize={activePane.naturalSize}
+        zoom={activePane.transform.zoom}
+        fitMode={activePane.transform.fitMode}
+        backdrop={backdrop}
+        layout={layout}
+        syncPanZoom={syncPanZoom}
+        curtainMode={curtainMode}
+        canCurtain={canCurtain}
+        engine={engine}
+        studioOpen={studioOpen}
+        batchRunning={
+          activeBatchJob?.status === "running" || activeBatchJob?.status === "cancelling"
+        }
+        copySuccess={copySuccess}
+        saveSuccess={saveSuccess}
+        isDirty={isPaneDirty(activePane)}
+        onNewFile={() => setNewModalOpen(true)}
+        onOpenFile={() => void handleOpenFiles()}
+        onOpenFolder={() => void handleOpenFolder()}
+        onSave={() => void handleSavePane(activePaneIndex)}
+        onSaveAs={() => {
+          setSaveSuggestSame(false);
+          setSaveModalOpen(true);
+        }}
+        onOpenBatch={() => setBatchModalOpen(true)}
+        onOpenHelp={() => setHelpModalOpen(true)}
+        onZoomIn={() => applyZoomFactor(1.2)}
+        onZoomOut={() => applyZoomFactor(1 / 1.2)}
+        onZoomActual={() => applyZoomFactor("actual")}
+        onZoomFit={() => applyZoomFactor("fit")}
+        onCycleBackdrop={handleCycleBackdrop}
+        onSetLayout={handleLayoutChange}
+        onToggleSync={handleToggleSync}
+        onToggleCurtain={handleToggleCurtain}
+        onCopyImage={() => void handleCopyImage()}
+        onToggleStudio={() => setStudioOpen((v) => !v)}
+      />
+
+      {studioOpen && (
+        <EditToolOptionsBar
+          settings={editToolSettings}
+          selection={activePane.editSession?.selection ?? null}
+          floating={activePane.editSession?.floating ?? null}
+          spacePanning={spacePanning}
+          onChange={handleEditToolChange}
+          onClearSelection={() => {
+            if (!activePane.editSession) return;
+            handleUpdateEditSession(
+              activePaneIndex,
+              commitFloatingSelection(activePane.editSession, true),
+            );
+          }}
+          onDeleteSelectionPixels={() => {
+            if (!activePane.editSession) return;
+            handleUpdateEditSession(
+              activePaneIndex,
+              clearSelectionPixels(activePane.editSession),
+            );
+          }}
+          onCropToSelection={() => {
+            if (!activePane.editSession) return;
+            handleUpdateEditSession(
+              activePaneIndex,
+              cropSessionToSelection(commitFloatingSelection(activePane.editSession, false)),
+            );
+          }}
+          onInvertSelection={() => {
+            if (!activePane.editSession) return;
+            const settled = activePane.editSession.floating
+              ? commitFloatingSelection(activePane.editSession, false)
+              : activePane.editSession;
+            handleUpdateEditSession(activePaneIndex, {
+              ...settled,
+              selection: invertSelection(settled.width, settled.height, settled.selection),
+              revision: settled.revision + 1,
+            });
+          }}
+          onCommitFloating={() => {
+            if (!activePane.editSession) return;
+            handleUpdateEditSession(
+              activePaneIndex,
+              commitFloatingSelection(activePane.editSession, true),
+            );
+          }}
+          onCancelFloating={() => {
+            if (!activePane.editSession) return;
+            handleUpdateEditSession(
+              activePaneIndex,
+              cancelFloatingSelection(activePane.editSession),
+            );
+          }}
+        />
+      )}
+
+      <div className="flex-1 min-h-0 flex">
+        {studioOpen && (
+          <EditToolDock settings={editToolSettings} onChange={handleEditToolChange} />
+        )}
+
+        {/* Multi-pane or Curtain Viewport Grid */}
+        <main className={`flex-1 min-w-0 min-h-0 grid ${gridClass} gap-[1px] bg-neutral-800`}>
+          {Array.from({ length: paneCount }).map((_, idx) => {
+            const pane = panes[idx];
+            const paneFileIdx = findEntryIndexInPane(pane);
+            const showCurtain = curtainMode && idx === 0 && panes[1].entry !== null;
+            const prevHistoryEntry =
+              pane.historyIndex > 0 ? pane.history[pane.historyIndex - 1] : pane.entry;
+            const restoreSrc = prevHistoryEntry ? resolveImageSrc(prevHistoryEntry, engine) : null;
+            const liveSrcOverride =
+              studioOpen && maskEditor.active && idx === activePaneIndex && pane.editSession?.dirty
+                ? exportSessionPngDataUrl(pane.editSession)
+                : null;
+            return (
+              <ViewerPane
+                key={idx}
+                paneIndex={idx}
+                paneLabel={PANE_LABELS[idx]}
+                isActive={idx === activePaneIndex}
+                showPaneChrome={paneCount > 1}
+                entry={pane.entry}
+                previewSrc={pane.previewDataUrl ?? liveSrcOverride}
+                compareEntry={showCurtain ? panes[1].entry : null}
+                beforeLabel={panes[0].entry ? `A: ${panes[0].entry.name}` : "Pane A"}
+                afterLabel={panes[1].entry ? `B: ${panes[1].entry.name}` : "Pane B"}
+                overlays={pane.overlays}
+                onOverlayClick={(_box, boxIdx) => {
+                  setActivePaneIndex(idx);
+                  setInspectIdx(boxIdx);
+                }}
+                onExitPreview={() => handleExitPreview(idx)}
+                cropActive={studioOpen && cropActive && idx === activePaneIndex}
+                cropRect={idx === activePaneIndex ? cropRect : null}
+                onCropChange={setCropRect}
+                maskEditor={
+                  studioOpen && idx === activePaneIndex ? maskEditor : undefined
+                }
+                maskRestoreSrc={idx === activePaneIndex ? restoreSrc : null}
+                maskCanvasRef={idx === activePaneIndex ? maskCanvasRef : undefined}
+                onCanUndoMaskStroke={setCanUndoMaskStroke}
+                engine={engine}
+                backdrop={backdrop}
+                transform={pane.transform}
+                canPrev={paneFileIdx > 0}
+                canNext={paneFileIdx >= 0 && paneFileIdx < pane.files.length - 1}
+                isDraggingOver={isDraggingOver && idx === activePaneIndex}
+                editSession={pane.editSession}
+                isEditMode={studioOpen}
+                toolSettings={editToolSettings}
+                spacePanning={spacePanning}
+                onUpdateEditSession={(next) => handleUpdateEditSession(idx, next)}
+                onPickColor={handlePickColor}
+                onEditTelemetry={emitEditTelemetry}
+                onDeselectEdit={() => {
+                  if (!pane.editSession) return;
+                  handleUpdateEditSession(idx, commitFloatingSelection(pane.editSession, true));
+                }}
+                onFocus={() => setActivePaneIndex(idx)}
+                onClearPane={() => requestClearPane(idx)}
+                onTransformChange={(next, delta) => handlePaneTransform(idx, next, delta)}
+                onNaturalSize={(size) => {
+                  setPanes((prev) =>
+                    prev.map((p, pIdx) => (pIdx === idx ? { ...p, naturalSize: size } : p)),
+                  );
+                }}
+                onPrev={() => {
+                  setActivePaneIndex(idx);
+                  stepPaneFile(idx, -1);
+                }}
+                onNext={() => {
+                  setActivePaneIndex(idx);
+                  stepPaneFile(idx, 1);
+                }}
+                onOpenFile={() => void handleOpenFiles(idx)}
+                onOpenFolder={() => void handleOpenFolder(idx)}
+              />
+            );
+          })}
+        </main>
+
+        {studioOpen && (
+          <StudioPanel
+            paneLabel={PANE_LABELS[activePaneIndex]}
+            activeEntry={activeEffectiveEntry}
+            naturalSize={activePane.naturalSize}
+            engine={engine}
+            tools={tools}
+            pluginErrors={pluginErrors}
+            pluginsDir={pluginsDir}
+            canUndo={
+              Boolean(
+                activePane.editSession &&
+                  (activePane.editSession.undoStack.length > 0 ||
+                    Boolean(activePane.editSession.floating)),
+              ) || activePane.historyIndex > 0
+            }
+            canRedo={
+              Boolean(activePane.editSession && activePane.editSession.redoStack.length > 0) ||
+              (activePane.historyIndex >= 0 &&
+                activePane.historyIndex < activePane.history.length - 1)
+            }
+            canReset={Boolean(activePane.editSession?.dirty) || activePane.historyIndex > 0}
+            historyCount={
+              (activePane.editSession?.undoStack.length ?? 0) +
+              Math.max(0, activePane.history.length - 1)
+            }
+            historyIndex={
+              (activePane.editSession?.undoStack.length ?? 0) +
+              Math.max(0, activePane.historyIndex)
+            }
+            overlays={activePane.overlays}
+            hasPreview={activePane.previewDataUrl !== null}
+            separatedItems={activePane.separatedItems}
+            customNames={activePane.customNames}
+            cropActive={cropActive}
+            cropRect={cropRect}
+            maskEditor={maskEditor}
+            canUndoMaskStroke={canUndoMaskStroke}
+            aiStatus={aiStatus}
+            aiDownloadProgress={aiDownloadProgress}
+            captionModelId={captionModelId}
+            onChangeCaptionModel={setCaptionModelId}
+            editSession={activePane.editSession}
+            onUpdateEditSession={(nextSess) => {
+              setPanes((prev) =>
+                prev.map((p, i) => (i === activePaneIndex ? { ...p, editSession: nextSess } : p)),
+              );
+            }}
+            busy={studioBusy}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
+            onReset={handleResetEdits}
+            onTransform={(opts) => void handleTransform(opts)}
+            onToggleCrop={() => {
+              setMaskEditor((m) => ({ ...m, active: false }));
+              handleToggleCrop();
+            }}
+            onApplyCrop={handleApplyCrop}
+            onMaskEditorChange={(next) => {
+              if (next.active) {
+                setCropActive(false);
+                handleExitPreview(activePaneIndex);
+              }
+              setMaskEditor(next);
+            }}
+            onUndoMaskStroke={() => maskCanvasRef.current?.undoStroke()}
+            onApplyMask={() => {
+              const dataUrl = maskCanvasRef.current?.exportPngDataUrl();
+              setMaskEditor((m) => ({ ...m, active: false }));
+              if (dataUrl) {
+                pushPaneEdit(activePaneIndex, dataUrl, "Mask Touch-Up");
+              }
+            }}
+            onCancelMask={() => setMaskEditor((m) => ({ ...m, active: false }))}
+            onAIStatusUpdated={(next) => setAiStatus(next)}
+            onExitPreview={() => handleExitPreview(activePaneIndex)}
+            onPreviewResult={(res, outFmt, outQual) => {
+              const items = Array.isArray(res.metadata?.items)
+                ? (res.metadata.items as SeparatedItemMeta[])
+                : [];
+              setInspectFormat(outFmt);
+              setInspectQuality(outQual);
+              setPanes((prev) =>
+                prev.map((p, i) =>
+                  i === activePaneIndex
+                    ? {
+                        ...p,
+                        overlays: res.overlays,
+                        previewDataUrl: res.result_data_url,
+                        separatedItems: items,
+                      }
+                    : p,
+                ),
+              );
+            }}
+            onInspectItem={(idx, outFmt, outQual) => {
+              setInspectFormat(outFmt);
+              setInspectQuality(outQual);
+              setInspectIdx(idx);
+            }}
+            onApplyAutoNames={(namesMap) => {
+              setPanes((prev) =>
+                prev.map((p, i) => {
+                  if (i !== activePaneIndex) return p;
+                  const nextNames = { ...p.customNames, ...namesMap };
+                  const nextOverlays = p.overlays.map((ov) => {
+                    const renamed = namesMap[ov.id];
+                    if (!renamed) return ov;
+                    const itemNum = ov.id.replace("item_", "");
+                    return { ...ov, label: `#${itemNum} ${renamed}` };
+                  });
+                  return { ...p, customNames: nextNames, overlays: nextOverlays };
+                }),
+              );
+            }}
+            onToolImageResult={(dataUrl, label) => pushPaneEdit(activePaneIndex, dataUrl, label)}
+            onOpenExtractedPaths={async (paths) => {
+              const entries = await inspectDroppedPaths(paths.slice(0, 6));
+              if (entries.length > 0) {
+                populateMultipleEntries(entries);
+              }
+            }}
+            onToolsReloaded={(nextTools, nextErrors) => {
+              setTools(nextTools);
+              setPluginErrors(nextErrors);
+            }}
+          />
+        )}
+      </div>
+
+      {studioOpen && (
+        <EditStatusBar
+          paneLabel={PANE_LABELS[activePaneIndex]}
+          paneIndex={activePaneIndex}
+          session={activePane.editSession}
+          zoom={activePane.transform.zoom}
+          toolSettings={editToolSettings}
+          subscribeTelemetry={subscribeEditTelemetry}
+        />
+      )}
+
+      <Filmstrip
+        files={activePaneFiles}
+        activePath={activeEntry ? (activeEntry.originPath ?? activeEntry.path) : null}
+        paneLabel={PANE_LABELS[activePaneIndex]}
+        showPaneBadge={paneCount > 1}
+        engine={engine}
+        onSelect={(item) => setPaneEntry(activePaneIndex, item)}
+      />
+
+      <NewImageModal
+        open={newModalOpen}
+        clipboardFallbackSize={
+          lastCopiedRegionRef.current
+            ? { width: lastCopiedRegionRef.current.w, height: lastCopiedRegionRef.current.h }
+            : null
+        }
+        onClose={() => setNewModalOpen(false)}
+        onCreate={handleCreateNewImage}
+      />
+
+      <UnsavedChangesModal
+        open={pendingUnsaved !== null}
+        targetDescription={
+          pendingUnsaved?.kind === "pane"
+            ? `Pane ${PANE_LABELS[pendingUnsaved.paneIndex]} (${panes[pendingUnsaved.paneIndex]?.entry?.name ?? "Image"})`
+            : pendingUnsaved?.kind === "app"
+              ? pendingUnsaved.dirtyIndices.length > 1
+                ? `${pendingUnsaved.dirtyIndices.length} open panes`
+                : `Pane ${PANE_LABELS[pendingUnsaved.dirtyIndices[0]]} (${panes[pendingUnsaved.dirtyIndices[0]]?.entry?.name ?? "Image"})`
+              : "This document"
+        }
+        onCancel={() => {
+          continueAfterSaveRef.current = null;
+          setPendingUnsaved(null);
+        }}
+        onDiscard={() => {
+          const pending = pendingUnsaved;
+          setPendingUnsaved(null);
+          continueAfterSaveRef.current = null;
+          if (!pending) return;
+          if (pending.kind === "pane") {
+            setPaneEntry(pending.paneIndex, null);
+            return;
+          }
+          allowCloseOnceRef.current = true;
+          void getCurrentWindow().close();
+        }}
+        onSave={() => {
+          const pending = pendingUnsaved;
+          if (!pending) return;
+          const targetIdx =
+            pending.kind === "pane" ? pending.paneIndex : pending.dirtyIndices[0];
+          continueAfterSaveRef.current = pending;
+          setPendingUnsaved(null);
+          void handleSavePane(targetIdx);
+        }}
+      />
+
+      <SaveAsModal
+        open={saveModalOpen}
+        entry={activeEffectiveEntry}
+        imageInfo={imageInfo}
+        formats={exportFormats}
+        engine={engine}
+        backdrop={backdrop}
+        suggestSameFormat={saveSuggestSame}
+        onClose={() => {
+          continueAfterSaveRef.current = null;
+          setSaveModalOpen(false);
+        }}
+        onSaved={async (savedPath, openInComparePane) => {
+          setSaveModalOpen(false);
+          const savedName = savedPath.split(/[\\/]/).pop() || "Saved.png";
+          const savedExt = savedName.split(".").pop()?.toLowerCase() || "png";
+          setPanes((prev) =>
+            prev.map((p, i) =>
+              i === activePaneIndex
+                ? {
+                    ...p,
+                    entry: p.entry
+                      ? { ...p.entry, originPath: savedPath, name: savedName, ext: savedExt }
+                      : p.entry,
+                    savedHistoryIndex: p.historyIndex,
+                    editSession: p.editSession
+                      ? { ...p.editSession, dirty: false, diskOverwritten: true }
+                      : null,
+                  }
+                : p,
+            ),
+          );
+          setSaveSuccess(true);
+          setTimeout(() => setSaveSuccess(false), 1400);
+          if (continueAfterSaveRef.current) {
+            finalizePendingCloseAfterSave(activePaneIndex);
+            return;
+          }
+          if (openInComparePane) {
+            const targetIdx = activePaneIndex === 0 ? 1 : 0;
+            try {
+              const listing = await openPath(savedPath);
+              const chosen =
+                listing.files.find((f) => f.path === listing.active_file) ??
+                listing.files[0] ??
+                null;
+              if (chosen) {
+                setPaneEntry(targetIdx, chosen, listing.files);
+                if (layout === "1") setLayout("2h");
+                setActivePaneIndex(targetIdx);
+                return;
+              }
+            } catch {
+              // Fall back to direct inspect when path lookup is unavailable
+            }
+            const entries = await inspectDroppedPaths([savedPath]);
+            if (entries[0]) {
+              setPaneEntry(targetIdx, entries[0], [entries[0]]);
+              if (layout === "1") setLayout("2h");
+              setActivePaneIndex(targetIdx);
+            }
+          }
+        }}
+      />
+
+      <ItemInspectorModal
+        open={inspectIdx !== null}
+        items={activePane.separatedItems}
+        overlays={activePane.overlays}
+        activeIndex={inspectIdx ?? 0}
+        previewDataUrl={activePane.previewDataUrl}
+        sourceDir={
+          activeEntry
+            ? parentDirOf(activeEntry.originPath ?? activeEntry.path)
+            : undefined
+        }
+        defaultFormat={inspectFormat}
+        defaultQuality={inspectQuality}
+        customNames={activePane.customNames}
+        formats={exportFormats}
+        engine={engine}
+        backdrop={backdrop}
+        aiStatus={aiStatus}
+        captionModels={captionModels}
+        captionModelId={captionModelId}
+        onChangeCaptionModel={setCaptionModelId}
+        onAIStatusUpdated={(next) => setAiStatus(next)}
+        onChangeIndex={(idx) => setInspectIdx(idx)}
+        onRename={(itemId, newName) => {
+          setPanes((prev) =>
+            prev.map((p, i) => {
+              if (i !== activePaneIndex) return p;
+              const nextNames = { ...p.customNames, [itemId]: newName };
+              const nextOverlays = p.overlays.map((ov) => {
+                if (ov.id !== itemId) return ov;
+                const itemNum = itemId.replace("item_", "");
+                return { ...ov, label: newName.trim() ? `#${itemNum} ${newName.trim()}` : ov.label };
+              });
+              return { ...p, customNames: nextNames, overlays: nextOverlays };
+            }),
+          );
+        }}
+        onOpenInPane={(dataUrl, fileName, targetPane) => {
+          const entry: ImageEntry = {
+            path: `item://${Date.now()}/${fileName}`,
+            name: fileName,
+            ext: "png",
+            size_bytes: dataUrlByteSize(dataUrl),
+            browser_native: true,
+            objectUrl: dataUrl,
+            originPath: activeEntry?.originPath ?? activeEntry?.path,
+          };
+          if (targetPane === "paneB") {
+            const targetIdx = activePaneIndex === 0 ? 1 : 0;
+            setPaneEntry(targetIdx, entry);
+            if (layout === "1") setLayout("2h");
+            setActivePaneIndex(targetIdx);
+          } else {
+            setPaneEntry(activePaneIndex, entry);
+          }
+        }}
+        onClose={() => setInspectIdx(null)}
+      />
+
+      <BatchModal
+        open={batchModalOpen}
+        folderFiles={activePaneFiles}
+        formats={exportFormats}
+        engine={engine}
+        activeBatchJob={activeBatchJob}
+        aiStatus={aiStatus}
+        captionModels={captionModels}
+        captionModelId={captionModelId}
+        onChangeCaptionModel={setCaptionModelId}
+        onAIStatusUpdated={(next) => setAiStatus(next)}
+        onBatchJobChange={setActiveBatchJob}
+        onOpenOutputsInSplit={async (paths) => {
+          const entries = await inspectDroppedPaths(paths.slice(0, 6));
+          if (entries.length > 0) populateMultipleEntries(entries);
+        }}
+        onClose={() => setBatchModalOpen(false)}
+      />
+
+      <DiagnosticsModal
+        open={helpModalOpen}
+        engine={engine}
+        aiStatus={aiStatus}
+        pluginsDir={pluginsDir}
+        pluginErrors={pluginErrors}
+        onAIStatusUpdated={(next) => setAiStatus(next)}
+        onClose={() => setHelpModalOpen(false)}
+      />
+    </div>
+  );
+}
