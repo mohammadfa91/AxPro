@@ -115,14 +115,18 @@ export function applyColorAdjustmentsToImageData(
     const gy = bounds.y + row;
     for (let col = 0; col < w; col++) {
       const gx = bounds.x + col;
-      if (mask && mask[gy * imageWidth + gx] === 0) continue;
+      const m = mask ? mask[gy * imageWidth + gx] : 255;
+      if (m === 0) continue;
 
       const i4 = (row * w + col) * 4;
       if (data[i4 + 3] === 0) continue;
 
-      let r = lut[data[i4]];
-      let g = lut[data[i4 + 1]];
-      let b = lut[data[i4 + 2]];
+      const origR = data[i4];
+      const origG = data[i4 + 1];
+      const origB = data[i4 + 2];
+      let r = lut[origR];
+      let g = lut[origG];
+      let b = lut[origB];
 
       if (hasHue) {
         [r, g, b] = rotateHueRgb(r, g, b, params.hue);
@@ -146,9 +150,20 @@ export function applyColorAdjustmentsToImageData(
         b = 255 - clampByte(b);
       }
 
-      data[i4] = clampByte(r);
-      data[i4 + 1] = clampByte(g);
-      data[i4 + 2] = clampByte(b);
+      const nextR = clampByte(r);
+      const nextG = clampByte(g);
+      const nextB = clampByte(b);
+      if (m >= 255) {
+        data[i4] = nextR;
+        data[i4 + 1] = nextG;
+        data[i4 + 2] = nextB;
+      } else {
+        const alpha = m / 255;
+        const inv = 1 - alpha;
+        data[i4] = Math.round(origR * inv + nextR * alpha);
+        data[i4 + 1] = Math.round(origG * inv + nextG * alpha);
+        data[i4 + 2] = Math.round(origB * inv + nextB * alpha);
+      }
     }
   }
 
@@ -168,12 +183,22 @@ function maskBlendBack(
     const gy = bounds.y + row;
     for (let col = 0; col < bounds.w; col++) {
       const gx = bounds.x + col;
-      if (mask[gy * imageWidth + gx] > 0) continue;
+      const m = mask[gy * imageWidth + gx];
+      if (m >= 255) continue;
       const i4 = (row * bounds.w + col) * 4;
-      after.data[i4] = before.data[i4];
-      after.data[i4 + 1] = before.data[i4 + 1];
-      after.data[i4 + 2] = before.data[i4 + 2];
-      after.data[i4 + 3] = before.data[i4 + 3];
+      if (m === 0) {
+        after.data[i4] = before.data[i4];
+        after.data[i4 + 1] = before.data[i4 + 1];
+        after.data[i4 + 2] = before.data[i4 + 2];
+        after.data[i4 + 3] = before.data[i4 + 3];
+      } else {
+        const alpha = m / 255;
+        const inv = 1 - alpha;
+        after.data[i4] = Math.round(before.data[i4] * inv + after.data[i4] * alpha);
+        after.data[i4 + 1] = Math.round(before.data[i4 + 1] * inv + after.data[i4 + 1] * alpha);
+        after.data[i4 + 2] = Math.round(before.data[i4 + 2] * inv + after.data[i4 + 2] * alpha);
+        after.data[i4 + 3] = Math.round(before.data[i4 + 3] * inv + after.data[i4 + 3] * alpha);
+      }
     }
   }
 }

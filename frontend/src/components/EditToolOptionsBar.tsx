@@ -29,6 +29,7 @@ const TOOL_NAMES: Record<EditToolSettings["tool"], string> = {
   select_rect: "Rect Select",
   select_ellipse: "Ellipse Select",
   select_lasso: "Lasso Select",
+  select_bspline: "B-Spline Select",
   wand: "Magic Wand",
   brush: "Brush",
   pencil: "Pixel Pencil",
@@ -203,11 +204,46 @@ export function EditToolOptionsBar({
           </label>
         )}
 
-        {(t === "select_rect" || t === "select_ellipse" || t === "select_lasso" || t === "wand") && (
+        {(t === "select_lasso" || t === "select_bspline") && (
+          <>
+            <label className="flex items-center gap-1.5 text-neutral-300">
+              <span className="text-neutral-400">Feather</span>
+              <input
+                type="range"
+                min={0}
+                max={25}
+                value={settings.selectionFeather}
+                onChange={(e) =>
+                  onChange({ ...settings, selectionFeather: Number(e.target.value) })
+                }
+                className="w-16 accent-sky-400 cursor-pointer"
+              />
+              <span className="font-mono text-sky-300 w-7">{settings.selectionFeather}px</span>
+            </label>
+            <label className="flex items-center gap-1 text-neutral-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={settings.antialiased}
+                onChange={(e) => onChange({ ...settings, antialiased: e.target.checked })}
+                className="accent-sky-400"
+              />
+              <span>Smooth Edge</span>
+            </label>
+          </>
+        )}
+
+        {t === "select_bspline" ? (
           <span className="text-neutral-500">
-            Ctrl = Add · Alt = Subtract
-            {t === "select_rect" || t === "select_ellipse" ? " · Shift = 1:1 Square/Circle" : ""}
+            Click = Add · Shift+Click / R-Click Node = Corner · Drag Node = Adjust · Dbl-Click /
+            Enter = Select · Ctrl = Add · Alt = Sub
           </span>
+        ) : (
+          (t === "select_rect" || t === "select_ellipse" || t === "select_lasso" || t === "wand") && (
+            <span className="text-neutral-500">
+              Ctrl = Add · Alt = Subtract
+              {t === "select_rect" || t === "select_ellipse" ? " · Shift = 1:1 Square/Circle" : ""}
+            </span>
+          )
         )}
         {t === "hand" && (
           <span className="text-neutral-500">

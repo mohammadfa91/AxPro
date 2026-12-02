@@ -16,6 +16,7 @@ export type EditToolId =
   | "select_rect"
   | "select_ellipse"
   | "select_lasso"
+  | "select_bspline"
   | "wand"
   | "shape"
   | "text"
@@ -81,6 +82,7 @@ export interface EditToolSettings {
   opacity: number; // 1..100 %
   tolerance: number; // 0..255 for bucket & magic wand
   antialiased: boolean;
+  selectionFeather: number; // 0..25 px soft edge feather
   shapeTemplate: ShapeTemplateId;
   shapeMode: ShapeDrawMode;
   shapeStrokeWidth: number; // 1..64 px

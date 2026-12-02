@@ -1,3 +1,4 @@
+import { type BSplineNode, traceClosedBSplinePath } from "./bspline";
 import type { EditSelection, SelectionRect } from "./types";
 
 export function parseHexRgba(hex: string, alpha = 255): [number, number, number, number] {
@@ -88,9 +89,12 @@ export function combineSelections(
     const rowOff = y * w;
     for (let x = 0; x < w; x++) {
       const idx = rowOff + x;
-      const keep = mode === "add" ? a[idx] > 0 || b[idx] > 0 : a[idx] > 0 && b[idx] === 0;
-      if (keep) {
-        out[idx] = 255;
+      const val =
+        mode === "add"
+          ? Math.max(a[idx], b[idx])
+          : Math.round((a[idx] * (255 - b[idx])) / 255);
+      if (val > 0) {
+        out[idx] = val;
         if (x < minX) minX = x;
         if (y < minY) minY = y;
         if (x > maxX) maxX = x;
@@ -132,8 +136,9 @@ export function invertSelection(
     const rowOff = y * width;
     for (let x = 0; x < width; x++) {
       const idx = rowOff + x;
-      if (src[idx] === 0) {
-        out[idx] = 255;
+      const val = 255 - src[idx];
+      if (val > 0) {
+        out[idx] = val;
         if (x < minX) minX = x;
         if (y < minY) minY = y;
         if (x > maxX) maxX = x;
@@ -176,37 +181,64 @@ export function buildEllipseSelection(
   return { width, height, bounds: b, mask };
 }
 
-export function buildLassoSelection(
+export interface SelectionMaskOptions {
+  antialiased?: boolean;
+  featherPx?: number;
+}
+
+/**
+ * Shared path-to-selection rasterizer used by Lasso and Corel-style B-Spline tools.
+ * Produces smooth 8-bit anti-aliased coverage (0..255) and optional Gaussian feathering.
+ */
+function buildSelectionFromPath(
   width: number,
   height: number,
-  points: Array<{ x: number; y: number }>,
+  drawPath: (ctx: CanvasRenderingContext2D) => boolean,
+  options: SelectionMaskOptions = {},
 ): EditSelection | null {
-  if (points.length < 3) return null;
-  const maskCanvas = document.createElement("canvas");
-  maskCanvas.width = width;
-  maskCanvas.height = height;
-  const mctx = maskCanvas.getContext("2d");
-  if (!mctx) return null;
+  const rawCanvas = document.createElement("canvas");
+  rawCanvas.width = width;
+  rawCanvas.height = height;
+  const rctx = rawCanvas.getContext("2d");
+  if (!rctx) return null;
 
-  mctx.fillStyle = "#ffffff";
-  mctx.beginPath();
-  mctx.moveTo(points[0].x, points[0].y);
-  for (let i = 1; i < points.length; i++) {
-    mctx.lineTo(points[i].x, points[i].y);
+  rctx.fillStyle = "#ffffff";
+  if (!drawPath(rctx)) return null;
+  rctx.fill();
+
+  const featherPx = Math.max(0, Math.min(25, Math.round(options.featherPx ?? 0)));
+  const antialiased = options.antialiased ?? true;
+
+  let readCanvas = rawCanvas;
+  if (featherPx > 0) {
+    const blurred = document.createElement("canvas");
+    blurred.width = width;
+    blurred.height = height;
+    const bctx = blurred.getContext("2d");
+    if (bctx) {
+      bctx.filter = `blur(${featherPx}px)`;
+      bctx.drawImage(rawCanvas, 0, 0);
+      readCanvas = blurred;
+    }
   }
-  mctx.closePath();
-  mctx.fill();
 
-  const img = mctx.getImageData(0, 0, width, height).data;
+  const readCtx = readCanvas.getContext("2d", { willReadFrequently: true });
+  if (!readCtx) return null;
+
+  const img = readCtx.getImageData(0, 0, width, height).data;
   const mask = new Uint8Array(width * height);
   let minX = width;
   let minY = height;
   let maxX = -1;
   let maxY = -1;
+
   for (let y = 0; y < height; y++) {
+    const rowOff = y * width;
     for (let x = 0; x < width; x++) {
-      if (img[(y * width + x) * 4 + 3] > 64) {
-        mask[y * width + x] = 255;
+      const alpha = img[(rowOff + x) * 4 + 3];
+      const val = antialiased || featherPx > 0 ? alpha : alpha >= 128 ? 255 : 0;
+      if (val > 0) {
+        mask[rowOff + x] = val;
         if (x < minX) minX = x;
         if (y < minY) minY = y;
         if (x > maxX) maxX = x;
@@ -214,6 +246,7 @@ export function buildLassoSelection(
       }
     }
   }
+
   if (maxX < minX || maxY < minY) return null;
   return {
     width,
@@ -221,6 +254,44 @@ export function buildLassoSelection(
     bounds: { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 },
     mask,
   };
+}
+
+export function buildLassoSelection(
+  width: number,
+  height: number,
+  points: Array<{ x: number; y: number }>,
+  options: SelectionMaskOptions = {},
+): EditSelection | null {
+  if (points.length < 3) return null;
+  return buildSelectionFromPath(
+    width,
+    height,
+    (ctx) => {
+      ctx.beginPath();
+      ctx.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) {
+        ctx.lineTo(points[i].x, points[i].y);
+      }
+      ctx.closePath();
+      return true;
+    },
+    options,
+  );
+}
+
+export function buildBSplineSelection(
+  width: number,
+  height: number,
+  nodes: BSplineNode[],
+  options: SelectionMaskOptions = {},
+): EditSelection | null {
+  if (nodes.length < 3) return null;
+  return buildSelectionFromPath(
+    width,
+    height,
+    (ctx) => traceClosedBSplinePath(ctx, nodes),
+    { antialiased: true, ...options },
+  );
 }
 
 function colorDist(data: Uint8ClampedArray, idx4: number, sr: number, sg: number, sb: number, sa: number): number {
@@ -438,22 +509,25 @@ export function drawSelectionOverlay(
 
   const { bounds, mask } = selection;
   if (mask) {
-    // Draw clean perimeter pixels + subtle blue highlight tint on masked selection
+    // Draw marching ants at the 50% mask contour (Corel/Photoshop convention) + proportional tint
     const img = ctx.createImageData(w, h);
     const dst = img.data;
     for (let y = bounds.y; y < bounds.y + bounds.h; y++) {
       for (let x = bounds.x; x < bounds.x + bounds.w; x++) {
         const pos = y * w + x;
-        if (!mask[pos]) continue;
+        const m = mask[pos];
+        if (!m) continue;
+        const inside = m >= 128;
         const isEdge =
-          x === 0 ||
-          y === 0 ||
-          x === w - 1 ||
-          y === h - 1 ||
-          !mask[pos - 1] ||
-          !mask[pos + 1] ||
-          !mask[pos - w] ||
-          !mask[pos + w];
+          inside &&
+          (x === 0 ||
+            y === 0 ||
+            x === w - 1 ||
+            y === h - 1 ||
+            mask[pos - 1] < 128 ||
+            mask[pos + 1] < 128 ||
+            mask[pos - w] < 128 ||
+            mask[pos + w] < 128);
         const i4 = pos * 4;
         if (isEdge) {
           const checker = ((x + y + Math.floor(dashOffset)) & 4) === 0;
@@ -465,7 +539,7 @@ export function drawSelectionOverlay(
           dst[i4] = 56;
           dst[i4 + 1] = 189;
           dst[i4 + 2] = 248;
-          dst[i4 + 3] = 26;
+          dst[i4 + 3] = Math.round((26 * m) / 255);
         }
       }
     }

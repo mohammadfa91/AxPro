@@ -21,9 +21,16 @@ import {
   renderFloatingToCanvas,
   updateFloatingTextMeta,
 } from "../editor/composite";
+import {
+  type BSplineNode,
+  getBSplineBounds,
+  hitTestBSplineNode,
+  traceClosedBSplinePath,
+} from "../editor/bspline";
 import { buildShapeFloatingBitmap, drawStyledShape } from "../editor/shapes";
 import { buildTextFloatingBitmap } from "../editor/textLayer";
 import {
+  buildBSplineSelection,
   buildEllipseSelection,
   buildLassoSelection,
   buildMagicWandSelection,
@@ -111,6 +118,14 @@ type DragAction =
       baseSelection: EditSelection | null;
       pointerId: number;
       points: Array<{ x: number; y: number }>;
+    }
+  | {
+      kind: "bspline_node";
+      pointerId: number;
+      nodeIndex: number;
+      startX: number;
+      startY: number;
+      moved: boolean;
     }
   | {
       kind: "transform";
@@ -381,6 +396,24 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
   const previewTextRef = useRef<HTMLSpanElement | null>(null);
   const [hoverCursor, setHoverCursor] = useState<string>("crosshair");
   const textAreaRef = useRef<HTMLTextAreaElement | null>(null);
+  const bsplineNodesRef = useRef<BSplineNode[]>([]);
+  const [bsplineNodes, setBsplineNodes] = useState<BSplineNode[]>([]);
+  const [bsplineNextCorner, setBsplineNextCorner] = useState(false);
+  const bsplineNextCornerRef = useRef(false);
+  bsplineNextCornerRef.current = bsplineNextCorner;
+  const bsplineBaseSelRef = useRef<EditSelection | null>(null);
+  const bsplineSelModeRef = useRef<SelectionCombineMode>("replace");
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const settingsRef = useRef(toolSettings);
+  settingsRef.current = toolSettings;
+  const onUpdateSessionRef = useRef(onUpdateSession);
+  onUpdateSessionRef.current = onUpdateSession;
+
+  const setBsplineDraft = (next: BSplineNode[]) => {
+    bsplineNodesRef.current = next;
+    setBsplineNodes(next);
+  };
 
   const isPanPassive = spacePanning || toolSettings.tool === "hand";
 
@@ -475,6 +508,71 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       }
       ctx.stroke();
       ctx.restore();
+    } else if (toolSettings.tool === "select_bspline" && bsplineNodesRef.current.length > 0) {
+      const nodes = bsplineNodesRef.current;
+      const hover = hoverPtRef.current;
+      const hoverNodeIdx = hover ? hitTestBSplineNode(nodes, hover.x, hover.y, zoom) : -1;
+      const snapClose = nodes.length >= 3 && hoverNodeIdx === 0;
+      const previewNodes: BSplineNode[] =
+        drag?.kind === "bspline_node" || !hover || snapClose || hoverNodeIdx >= 0
+          ? nodes
+          : [...nodes, { x: hover.x, y: hover.y, sharp: bsplineNextCornerRef.current }];
+
+      const lw = Math.max(1, 1.5 / Math.max(0.2, zoom));
+      ctx.save();
+      if (traceClosedBSplinePath(ctx, previewNodes)) {
+        if (previewNodes.length >= 3) {
+          ctx.fillStyle = "rgba(56, 189, 248, 0.12)";
+          ctx.fill();
+        }
+        ctx.lineWidth = lw * 1.8;
+        ctx.strokeStyle = "rgba(15, 23, 42, 0.85)";
+        ctx.stroke();
+        ctx.lineWidth = lw;
+        ctx.strokeStyle = "#38bdf8";
+        ctx.stroke();
+      }
+
+      // Control cage guide lines connecting control vertices
+      if (previewNodes.length >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(previewNodes[0].x, previewNodes[0].y);
+        for (let i = 1; i < previewNodes.length; i++) {
+          ctx.lineTo(previewNodes[i].x, previewNodes[i].y);
+        }
+        if (previewNodes.length >= 3) ctx.closePath();
+        ctx.lineWidth = Math.max(0.75, 1 / Math.max(0.25, zoom));
+        ctx.setLineDash([Math.max(3, 4 / zoom), Math.max(3, 4 / zoom)]);
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.65)";
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // Draw Corel-style CV handles (circle = smooth, diamond = sharp corner)
+      const r = Math.max(3, 4.5 / Math.max(0.25, zoom));
+      for (let i = 0; i < nodes.length; i++) {
+        const pt = nodes[i];
+        const isFirstClose = i === 0 && snapClose;
+        const isHot = i === hoverNodeIdx;
+        ctx.beginPath();
+        if (pt.sharp) {
+          ctx.moveTo(pt.x, pt.y - r * 1.25);
+          ctx.lineTo(pt.x + r * 1.25, pt.y);
+          ctx.lineTo(pt.x, pt.y + r * 1.25);
+          ctx.lineTo(pt.x - r * 1.25, pt.y);
+          ctx.closePath();
+          ctx.fillStyle = isHot ? "#fde68a" : "#fbbf24";
+          ctx.strokeStyle = "#0f172a";
+        } else {
+          ctx.arc(pt.x, pt.y, isFirstClose ? r * 1.45 : r, 0, Math.PI * 2);
+          ctx.fillStyle = isFirstClose ? "#34d399" : isHot ? "#7dd3fc" : "#0f172a";
+          ctx.strokeStyle = isFirstClose ? "#022c22" : "#38bdf8";
+        }
+        ctx.lineWidth = lw;
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
     } else if (drag?.kind === "draw_shape") {
       const rect = makeShapeRect(
         drag.startX,
@@ -528,6 +626,88 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     redrawOverlay();
   });
 
+  const commitBSplineDraft = (explicitNodes?: BSplineNode[]) => {
+    const nodes = explicitNodes ?? bsplineNodesRef.current;
+    const s = sessionRef.current;
+    const cfg = settingsRef.current;
+    dragRef.current = null;
+    setBsplineDraft([]);
+    setBsplineNextCorner(false);
+    if (nodes.length < 3) {
+      redrawOverlay();
+      return;
+    }
+    const piece = buildBSplineSelection(s.width, s.height, nodes, {
+      antialiased: cfg.antialiased,
+      featherPx: cfg.selectionFeather,
+    });
+    const combined = combineSelections(bsplineBaseSelRef.current, piece, bsplineSelModeRef.current);
+    bsplineBaseSelRef.current = null;
+    bsplineSelModeRef.current = "replace";
+    onUpdateSessionRef.current({
+      ...s,
+      selection: combined,
+      floating: null,
+      revision: s.revision + 1,
+    });
+  };
+
+  const cancelBSplineDraft = () => {
+    dragRef.current = null;
+    bsplineBaseSelRef.current = null;
+    bsplineSelModeRef.current = "replace";
+    setBsplineDraft([]);
+    setBsplineNextCorner(false);
+    redrawOverlay();
+  };
+
+  const undoLastBSplineNode = () => {
+    const cur = bsplineNodesRef.current;
+    if (cur.length === 0) return;
+    setBsplineDraft(cur.slice(0, -1));
+    redrawOverlay();
+  };
+
+  // Clear B-Spline draft when switching tools or image, and handle Enter/Esc/Backspace/V
+  useEffect(() => {
+    if (toolSettings.tool !== "select_bspline" && bsplineNodesRef.current.length > 0) {
+      cancelBSplineDraft();
+    }
+  }, [toolSettings.tool, session.sourceKey]);
+
+  useEffect(() => {
+    if (toolSettings.tool !== "select_bspline") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (bsplineNodesRef.current.length === 0) return;
+      const target = e.target;
+      if (
+        target instanceof HTMLElement &&
+        target.closest('input, textarea, select, [contenteditable="true"]')
+      ) {
+        return;
+      }
+      if (e.key === "Enter" && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        commitBSplineDraft();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelBSplineDraft();
+      } else if (e.key === "Backspace" || e.key === "Delete") {
+        e.preventDefault();
+        e.stopPropagation();
+        undoLastBSplineNode();
+      } else if (e.key.toLowerCase() === "v" && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        setBsplineNextCorner((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [toolSettings.tool]);
+
   // Gentle marching ants for non-masked selection or active Transform box
   useEffect(() => {
     const animateBox = Boolean(session.floating || (session.selection && !session.selection.mask));
@@ -577,7 +757,11 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
   ) => {
     const t = toolSettings.tool;
     const isSelectTool =
-      t === "select_rect" || t === "select_ellipse" || t === "select_lasso" || t === "wand";
+      t === "select_rect" ||
+      t === "select_ellipse" ||
+      t === "select_lasso" ||
+      t === "select_bspline" ||
+      t === "wand";
     const isEyedropHover = t === "eyedropper" || (altKey && !isSelectTool);
     const sampled = isEyedropHover ? readCompositePixel(x, y) : null;
 
@@ -633,6 +817,8 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       const iy1 = Math.min(session.height, Math.ceil(maxY));
       liveSelection =
         ix1 > ix0 && iy1 > iy0 ? { x: ix0, y: iy0, w: ix1 - ix0, h: iy1 - iy0 } : null;
+    } else if (t === "select_bspline" && bsplineNodesRef.current.length >= 2) {
+      liveSelection = getBSplineBounds(bsplineNodesRef.current, session.width, session.height);
     } else if (drag?.kind === "draw_shape") {
       const rect = makeShapeRect(
         drag.startX,
@@ -690,13 +876,22 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       const gy = b.y + row;
       for (let col = 0; col < b.w; col++) {
         const gx = b.x + col;
-        if (!isPointSelected(sel, gx, gy)) {
-          const dstI = (row * b.w + col) * 4;
-          const srcI = (gy * session.width + gx) * 4;
+        const m = sel.mask ? sel.mask[gy * session.width + gx] : isPointSelected(sel, gx, gy) ? 255 : 0;
+        if (m >= 255) continue;
+        const dstI = (row * b.w + col) * 4;
+        const srcI = (gy * session.width + gx) * 4;
+        if (m === 0) {
           cur.data[dstI] = beforeFull.data[srcI];
           cur.data[dstI + 1] = beforeFull.data[srcI + 1];
           cur.data[dstI + 2] = beforeFull.data[srcI + 2];
           cur.data[dstI + 3] = beforeFull.data[srcI + 3];
+        } else {
+          const alpha = m / 255;
+          const inv = 1 - alpha;
+          cur.data[dstI] = Math.round(beforeFull.data[srcI] * inv + cur.data[dstI] * alpha);
+          cur.data[dstI + 1] = Math.round(beforeFull.data[srcI + 1] * inv + cur.data[dstI + 1] * alpha);
+          cur.data[dstI + 2] = Math.round(beforeFull.data[srcI + 2] * inv + cur.data[dstI + 2] * alpha);
+          cur.data[dstI + 3] = Math.round(beforeFull.data[srcI + 3] * inv + cur.data[dstI + 3] * alpha);
         }
       }
     }
@@ -903,6 +1098,12 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       } else setHoverCursor("move");
       return;
     }
+    if (toolSettings.tool === "select_bspline") {
+      const nodes = bsplineNodesRef.current;
+      const hitIdx = nodes.length > 0 ? hitTestBSplineNode(nodes, x, y, zoom) : -1;
+      setHoverCursor(hitIdx === 0 && nodes.length >= 3 ? "pointer" : hitIdx >= 0 ? "grab" : "crosshair");
+      return;
+    }
     if (toolSettings.tool === "text") {
       setHoverCursor("text");
       return;
@@ -917,9 +1118,24 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
 
     const t = toolSettings.tool;
     const isSelectTool =
-      t === "select_rect" || t === "select_ellipse" || t === "select_lasso" || t === "wand";
+      t === "select_rect" ||
+      t === "select_ellipse" ||
+      t === "select_lasso" ||
+      t === "select_bspline" ||
+      t === "wand";
+    const imageBox = imageBoxRef.current;
+    if (!imageBox) return;
+
+    const { x, y } = toImageCoords(e.clientX, e.clientY, imageBox, session.width, session.height);
+    const inBounds = x >= 0 && y >= 0 && x < session.width && y < session.height;
+    const bsplineHitOnRight =
+      e.button === 2 &&
+      t === "select_bspline" &&
+      hitTestBSplineNode(bsplineNodesRef.current, x, y, zoom) >= 0;
+
     const usesRightClickAction =
       (e.altKey && !isSelectTool) ||
+      bsplineHitOnRight ||
       t === "brush" ||
       t === "pencil" ||
       t === "eraser" ||
@@ -928,12 +1144,7 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       t === "shape";
     if (e.button === 2 && !usesRightClickAction) return;
 
-    const imageBox = imageBoxRef.current;
-    if (!imageBox) return;
     e.stopPropagation();
-
-    const { x, y } = toImageCoords(e.clientX, e.clientY, imageBox, session.width, session.height);
-    const inBounds = x >= 0 && y >= 0 && x < session.width && y < session.height;
     const targetColorSlot = e.button === 2 ? "secondary" : "primary";
 
     if (t === "eyedropper" || (e.altKey && !isSelectTool)) {
@@ -1119,6 +1330,55 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       return;
     }
 
+    if (t === "select_bspline") {
+      const nodes = bsplineNodesRef.current;
+      const hitIdx = hitTestBSplineNode(nodes, x, y, zoom);
+
+      if (hitIdx >= 0) {
+        if (e.button === 2) {
+          const updated = nodes.map((n, idx) =>
+            idx === hitIdx ? { ...n, sharp: !n.sharp } : n,
+          );
+          setBsplineDraft(updated);
+          redrawOverlay();
+          return;
+        }
+        if (e.detail >= 2 && nodes.length >= 3) {
+          commitBSplineDraft();
+          return;
+        }
+        e.currentTarget.setPointerCapture(e.pointerId);
+        dragRef.current = {
+          kind: "bspline_node",
+          pointerId: e.pointerId,
+          nodeIndex: hitIdx,
+          startX: x,
+          startY: y,
+          moved: false,
+        };
+        redrawOverlay();
+        return;
+      }
+
+      if (e.button !== 0) return;
+      if (e.detail >= 2 && nodes.length >= 3) {
+        commitBSplineDraft();
+        return;
+      }
+      if (nodes.length === 0) {
+        bsplineBaseSelRef.current = session.selection;
+        bsplineSelModeRef.current = selMode;
+      }
+      const nextNodes: BSplineNode[] = [
+        ...nodes,
+        { x, y, sharp: e.shiftKey || bsplineNextCornerRef.current },
+      ];
+      setBsplineDraft(nextNodes);
+      updateCursorPreviewAndTelemetry(e.clientX, e.clientY, x, y, e.altKey);
+      redrawOverlay();
+      return;
+    }
+
     if (t === "move") {
       if (!session.floating && !session.selection && !inBounds) {
         return;
@@ -1234,6 +1494,17 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       return;
     }
 
+    if (drag.kind === "bspline_node") {
+      if (Math.hypot(x - drag.startX, y - drag.startY) >= 2) drag.moved = true;
+      const updated = bsplineNodesRef.current.map((n, idx) =>
+        idx === drag.nodeIndex ? { ...n, x, y } : n,
+      );
+      setBsplineDraft(updated);
+      updateCursorPreviewAndTelemetry(e.clientX, e.clientY, x, y, e.altKey);
+      redrawOverlay();
+      return;
+    }
+
     if (drag.kind === "draw_shape") {
       drag.curX = x;
       drag.curY = y;
@@ -1326,9 +1597,29 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     }
 
     if (drag.kind === "select_lasso") {
-      const piece = buildLassoSelection(session.width, session.height, drag.points);
+      const piece = buildLassoSelection(session.width, session.height, drag.points, {
+        antialiased: toolSettings.antialiased,
+        featherPx: toolSettings.selectionFeather,
+      });
       const combined = combineSelections(drag.baseSelection, piece, drag.selMode);
       onUpdateSession({ ...session, selection: combined, floating: null, revision: session.revision + 1 });
+      return;
+    }
+
+    if (drag.kind === "bspline_node") {
+      const nodes = bsplineNodesRef.current;
+      if (!drag.moved) {
+        if (e.shiftKey) {
+          const updated = nodes.map((n, idx) =>
+            idx === drag.nodeIndex ? { ...n, sharp: !n.sharp } : n,
+          );
+          setBsplineDraft(updated);
+        } else if (drag.nodeIndex === 0 && nodes.length >= 3) {
+          commitBSplineDraft(nodes);
+          return;
+        }
+      }
+      redrawOverlay();
       return;
     }
 
@@ -1433,9 +1724,21 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       ref={containerOverlayRef}
       onContextMenu={(e) => {
         const t = toolSettings.tool;
+        let hitSplineNode = false;
+        if (!isPanPassive && t === "select_bspline" && imageBoxRef.current && bsplineNodesRef.current.length > 0) {
+          const pt = toImageCoords(
+            e.clientX,
+            e.clientY,
+            imageBoxRef.current,
+            session.width,
+            session.height,
+          );
+          hitSplineNode = hitTestBSplineNode(bsplineNodesRef.current, pt.x, pt.y, zoom) >= 0;
+        }
         const usesRightClickTool =
           !isPanPassive &&
           (e.altKey ||
+            hitSplineNode ||
             t === "brush" ||
             t === "pencil" ||
             t === "eraser" ||
@@ -1458,6 +1761,56 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
         isPanPassive ? "pointer-events-none" : ""
       }`}
     >
+      {/* Floating Corel-style B-Spline Drafting Bar */}
+      {toolSettings.tool === "select_bspline" && bsplineNodes.length > 0 && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          className="absolute top-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-sky-400/50 bg-neutral-950/92 backdrop-blur-xs shadow-2xl text-[10px] text-neutral-200"
+        >
+          <span className="font-mono text-sky-300 font-semibold">{bsplineNodes.length} pts</span>
+          <span className="h-3 w-px bg-neutral-800" />
+          <button
+            type="button"
+            onClick={() => setBsplineNextCorner((v) => !v)}
+            title="Toggle sharp corner point placement (V or hold Shift)"
+            className={`px-2 py-0.5 rounded-full border cursor-pointer transition-colors ${
+              bsplineNextCorner
+                ? "bg-amber-500/20 border-amber-400/60 text-amber-200 font-medium"
+                : "bg-neutral-900 border-neutral-700 text-neutral-300 hover:bg-neutral-800"
+            }`}
+          >
+            {bsplineNextCorner ? "Corner (V)" : "Smooth (V)"}
+          </button>
+          <button
+            type="button"
+            onClick={undoLastBSplineNode}
+            title="Undo last point (Backspace)"
+            className="px-2 py-0.5 rounded-full bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-neutral-300 cursor-pointer"
+          >
+            Undo
+          </button>
+          <button
+            type="button"
+            disabled={bsplineNodes.length < 3}
+            onClick={() => commitBSplineDraft()}
+            title="Convert B-Spline to selection (Enter / Double-Click)"
+            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-sky-500 hover:bg-sky-400 disabled:opacity-40 text-neutral-950 font-semibold cursor-pointer"
+          >
+            <Check className="w-3 h-3" />
+            <span>Select</span>
+          </button>
+          <button
+            type="button"
+            onClick={cancelBSplineDraft}
+            title="Cancel spline (Esc)"
+            className="p-1 rounded-full text-neutral-400 hover:text-white hover:bg-neutral-800 cursor-pointer"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+
       {/* Floating live typing bar attached to the active floating Text transform (no extra layer created) */}
       {activeTextMeta && inlineTextPos && (
         <div

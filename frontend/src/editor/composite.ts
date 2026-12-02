@@ -489,8 +489,12 @@ export function liftFloatingSelection(session: EditSession): EditSession {
         const gy = origBounds.y + r;
         for (let c = 0; c < origBounds.w; c++) {
           const gx = origBounds.x + c;
-          if (sel.mask[gy * session.width + gx] === 0) {
+          const m = sel.mask[gy * session.width + gx];
+          if (m === 0) {
             bmImg.data[(r * origBounds.w + c) * 4 + 3] = 0;
+          } else if (m < 255) {
+            const idx4 = (r * origBounds.w + c) * 4 + 3;
+            bmImg.data[idx4] = Math.round((bmImg.data[idx4] * m) / 255);
           }
         }
       }
@@ -509,8 +513,12 @@ export function liftFloatingSelection(session: EditSession): EditSession {
         const gy = origBounds.y + r;
         for (let c = 0; c < origBounds.w; c++) {
           const gx = origBounds.x + c;
-          if (sel.mask[gy * session.width + gx] > 0) {
+          const m = sel.mask[gy * session.width + gx];
+          if (m >= 255) {
             baseImg.data[(r * origBounds.w + c) * 4 + 3] = 0;
+          } else if (m > 0) {
+            const idx4 = (r * origBounds.w + c) * 4 + 3;
+            baseImg.data[idx4] = Math.round((baseImg.data[idx4] * (255 - m)) / 255);
           }
         }
       }
@@ -691,8 +699,12 @@ export function extractSelectionCanvas(
         const gy = y + row;
         for (let col = 0; col < w; col++) {
           const gx = x + col;
-          if (sel.mask[gy * session.width + gx] === 0) {
+          const m = sel.mask[gy * session.width + gx];
+          if (m === 0) {
             img.data[(row * w + col) * 4 + 3] = 0;
+          } else if (m < 255) {
+            const idx4 = (row * w + col) * 4 + 3;
+            img.data[idx4] = Math.round((img.data[idx4] * m) / 255);
           }
         }
       }
@@ -862,8 +874,12 @@ export function clearSelectionPixels(session: EditSession): EditSession {
       const gy = b.y + row;
       for (let col = 0; col < b.w; col++) {
         const gx = b.x + col;
-        if (sel.mask[gy * session.width + gx] > 0) {
+        const m = sel.mask[gy * session.width + gx];
+        if (m >= 255) {
           after.data[(row * b.w + col) * 4 + 3] = 0;
+        } else if (m > 0) {
+          const idx4 = (row * b.w + col) * 4 + 3;
+          after.data[idx4] = Math.round((after.data[idx4] * (255 - m)) / 255);
         }
       }
     }

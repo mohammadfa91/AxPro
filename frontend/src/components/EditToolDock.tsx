@@ -9,6 +9,7 @@ import {
   Pencil,
   Pipette,
   Shapes,
+  SplinePointer,
   SquareDashed,
   Type,
   Wand2,
@@ -31,6 +32,7 @@ const TOOL_GROUPS: Array<
     { id: "select_rect", label: "Rectangle Select", shortcut: "M", icon: SquareDashed },
     { id: "select_ellipse", label: "Ellipse Select", icon: CircleDashed },
     { id: "select_lasso", label: "Lasso Select", shortcut: "L", icon: Lasso },
+    { id: "select_bspline", label: "B-Spline Select (Corel-style)", shortcut: "K", icon: SplinePointer },
     { id: "wand", label: "Magic Wand Select", shortcut: "W", icon: Wand2 },
   ],
   [
