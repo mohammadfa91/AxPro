@@ -527,6 +527,22 @@ class AIUpscaleAndAutoNameTests(unittest.TestCase):
             finally:
                 ai_mod.models_dir = orig_dir_fn
 
+    def test_pip_report_parsing_handles_prefixed_console_lines(self) -> None:
+        import core.ai_models as ai_mod
+
+        mgr = ai_mod.AIModelManager()
+        prefixed = (
+            "Collecting onnxruntime-directml\n"
+            "  Downloading onnxruntime_directml.whl.metadata\n"
+            '{"version": "1", "install": [{"download_info": {"url": "https://example.org/ort.whl", "archive_info": {"size": 12345}}}]}\n'
+        )
+        parsed = mgr._parse_pip_report_json(prefixed)
+        self.assertEqual(parsed["version"], "1")
+        self.assertEqual(parsed["install"][0]["download_info"]["size"] if "size" in parsed["install"][0]["download_info"] else parsed["install"][0]["download_info"]["archive_info"]["size"], 12345)
+
+        with self.assertRaises(ValueError):
+            mgr._parse_pip_report_json("Collecting nothing here without json")
+
 
 if __name__ == "__main__":
     unittest.main()

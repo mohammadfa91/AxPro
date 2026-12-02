@@ -240,6 +240,7 @@ pub async fn install_isolated_python_engine(app: AppHandle) -> Result<PathBuf, S
                 .arg("--python")
                 .arg("3.11")
                 .arg("--managed-python")
+                .arg("--seed")
                 .arg("--clear")
                 .arg(&venv_clone)
                 .env("UV_PYTHON_INSTALL_DIR", &py_dir_clone);

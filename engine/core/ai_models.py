@@ -530,6 +530,49 @@ class AIModelManager:
         if progress_cb:
             progress_cb({"model_id": RUNTIME_KEY, **state})
 
+    @staticmethod
+    def _subprocess_flags() -> int:
+        return int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if sys.platform == "win32" else 0
+
+    @staticmethod
+    def _parse_pip_report_json(raw: str) -> dict[str, Any]:
+        text = raw.strip()
+        start = text.find("{")
+        if start < 0:
+            raise ValueError("pip did not emit JSON report data")
+        return json.loads(text[start:])
+
+    @staticmethod
+    def _ensure_pip_available() -> None:
+        flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if sys.platform == "win32" else 0
+        probe = subprocess.run(
+            [sys.executable, "-m", "pip", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=flags,
+        )
+        if probe.returncode == 0:
+            return
+        local_uv = Path(sys.executable).resolve().parent.parent.parent / "bin" / "uv.exe"
+        if local_uv.is_file():
+            uv_res = subprocess.run(
+                [str(local_uv), "pip", "install", "--python", sys.executable, "pip"],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                creationflags=flags,
+            )
+            if uv_res.returncode == 0:
+                return
+        subprocess.run(
+            [sys.executable, "-m", "ensurepip", "--upgrade"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            creationflags=flags,
+        )
+
     def _resolve_runtime_wheels(self, prefer_gpu: bool) -> tuple[str, list[dict[str, Any]]]:
         wdir = wheel_cache_dir()
         manifest_path = wdir / "runtime_manifest.json"
@@ -541,6 +584,8 @@ class AIModelManager:
             except Exception:
                 pass
 
+        self._ensure_pip_available()
+        flags = self._subprocess_flags()
         candidates = (
             ["onnxruntime-directml", "onnxruntime"]
             if (prefer_gpu and sys.platform == "win32")
@@ -548,16 +593,49 @@ class AIModelManager:
         )
         last_err = "Failed to resolve ONNX Runtime wheels"
         for pkg in candidates:
-            proc = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "--dry-run", "--report", "-", pkg],
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            if proc.returncode != 0:
-                last_err = (proc.stderr or proc.stdout or last_err)[-500:]
+            report_file = wdir / f".pip_report_{pkg}.json"
+            try:
+                report_file.unlink(missing_ok=True)
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pip",
+                        "install",
+                        "--dry-run",
+                        "--quiet",
+                        "--no-input",
+                        "--disable-pip-version-check",
+                        "--report",
+                        str(report_file),
+                        pkg,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    creationflags=flags,
+                )
+                if proc.returncode != 0:
+                    last_err = (proc.stderr or proc.stdout or last_err)[-500:]
+                    continue
+                raw_report = (
+                    report_file.read_text(encoding="utf-8")
+                    if report_file.is_file()
+                    else (proc.stdout or "")
+                )
+                if not raw_report.strip():
+                    last_err = f"pip returned an empty report for {pkg}: {(proc.stderr or '')[-300:]}"
+                    continue
+                report = self._parse_pip_report_json(raw_report)
+            except Exception as exc:
+                last_err = f"{pkg}: {exc}"
                 continue
-            report = json.loads(proc.stdout)
+            finally:
+                try:
+                    report_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
             wheels: list[dict[str, Any]] = []
             for item in report.get("install", []):
                 dl_info = item.get("download_info", {})
@@ -713,6 +791,7 @@ class AIModelManager:
                 capture_output=True,
                 text=True,
                 timeout=300,
+                creationflags=self._subprocess_flags(),
             )
             if proc.returncode != 0:
                 raise RuntimeError((proc.stderr or proc.stdout or "pip install failed")[-600:])
