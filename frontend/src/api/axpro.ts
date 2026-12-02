@@ -801,9 +801,20 @@ export interface UpdateDownloadProgress {
   error: string | null;
 }
 
+export const AXPRO_GITHUB_REPO_URL = "https://github.com/mohammadfa91/AxPro";
+export const AXPRO_GITHUB_RELEASES_URL = "https://github.com/mohammadfa91/AxPro/releases";
+
 export async function getAppVersion(): Promise<string> {
-  if (!isTauriRuntime()) return "0.1.1";
+  if (!isTauriRuntime()) return "0.1.3";
   return invoke<string>("get_app_version");
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  return invoke<void>("open_external_url", { url });
 }
 
 export async function checkForUpdates(): Promise<UpdateCheckResult> {

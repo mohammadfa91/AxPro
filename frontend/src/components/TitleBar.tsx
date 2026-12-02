@@ -79,38 +79,46 @@ export function TitleBar({
   }, [inTauri]);
 
   return (
-    <div
-      data-tauri-drag-region
-      className="h-8 shrink-0 bg-neutral-950 border-b border-neutral-800/90 flex items-center justify-between select-none"
-    >
-      {/* Left: Brand & Active Document Title (all pointer-events-none so entire strip drags cleanly) */}
-      <div
-        data-tauri-drag-region
-        className="flex items-center gap-2 px-3 min-w-0 pointer-events-none"
-      >
-        <img
-          src="/axpro-icon.png"
-          alt="AxPro"
-          className="w-4 h-4 object-contain shrink-0"
-        />
-        <span className="text-[11px] font-semibold tracking-wide text-neutral-200 shrink-0">
-          AxPro
-        </span>
+    <div className="h-8 shrink-0 bg-neutral-950 border-b border-neutral-800/90 flex items-center justify-between select-none">
+      {/* Left: Draggable brand/title + clickable update/version pill outside drag-region */}
+      <div className="flex items-center gap-2 px-3 min-w-0 h-full">
+        <div
+          data-tauri-drag-region
+          className="flex items-center gap-2 min-w-0 h-full"
+        >
+          <img
+            src="/axpro-icon.png"
+            alt="AxPro"
+            data-tauri-drag-region
+            className="w-4 h-4 object-contain shrink-0 pointer-events-none"
+          />
+          <span
+            data-tauri-drag-region
+            className="text-[11px] font-semibold tracking-wide text-neutral-200 shrink-0"
+          >
+            AxPro
+          </span>
 
-        {activeEntry && (
-          <>
-            <span className="text-neutral-700">—</span>
-            <span className="text-[11px] text-neutral-300 truncate max-w-[340px]">
-              {activeEntry.name}
-            </span>
-            {isDirty && (
+          {activeEntry && (
+            <>
+              <span data-tauri-drag-region className="text-neutral-700">
+                —
+              </span>
               <span
-                title="Unsaved edits in active pane"
-                className="w-2 h-2 rounded-full bg-amber-400 shrink-0"
-              />
-            )}
-          </>
-        )}
+                data-tauri-drag-region
+                className="text-[11px] text-neutral-300 truncate max-w-[340px]"
+              >
+                {activeEntry.name}
+              </span>
+              {isDirty && (
+                <span
+                  title="Unsaved edits in active pane"
+                  className="w-2 h-2 rounded-full bg-amber-400 shrink-0"
+                />
+              )}
+            </>
+          )}
+        </div>
 
         {studioOpen && (
           <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-[9px] font-medium text-sky-300 uppercase tracking-wider shrink-0">
@@ -125,9 +133,10 @@ export function TitleBar({
         {onOpenUpdateModal && updateAvailable && latestVersion && (
           <button
             type="button"
+            onMouseDown={(e) => e.stopPropagation()}
             onClick={onOpenUpdateModal}
             title={`AxPro v${latestVersion} available — click to download & install`}
-            className="pointer-events-auto px-2 py-0.5 rounded-full bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/50 text-[10px] font-medium text-sky-300 cursor-pointer shrink-0 transition-colors"
+            className="px-2 py-0.5 rounded-full bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/50 text-[10px] font-medium text-sky-300 cursor-pointer shrink-0 transition-colors"
           >
             Update v{latestVersion}
           </button>
@@ -135,9 +144,10 @@ export function TitleBar({
         {onOpenUpdateModal && !updateAvailable && appVersion && (
           <button
             type="button"
+            onMouseDown={(e) => e.stopPropagation()}
             onClick={onOpenUpdateModal}
             title="Check for AxPro updates"
-            className="pointer-events-auto text-[10px] font-mono text-neutral-500 hover:text-neutral-300 cursor-pointer shrink-0"
+            className="px-1.5 py-0.5 rounded border border-transparent hover:border-neutral-700 hover:bg-neutral-900 text-[10px] font-mono text-neutral-400 hover:text-neutral-200 cursor-pointer shrink-0 transition-colors"
           >
             v{appVersion}
           </button>
@@ -152,6 +162,7 @@ export function TitleBar({
         <div className="flex items-center h-full shrink-0">
           <button
             type="button"
+            onMouseDown={(e) => e.stopPropagation()}
             onClick={() => void getCurrentWindow().minimize()}
             title="Minimize"
             aria-label="Minimize window"
@@ -161,6 +172,7 @@ export function TitleBar({
           </button>
           <button
             type="button"
+            onMouseDown={(e) => e.stopPropagation()}
             onClick={() => void getCurrentWindow().toggleMaximize()}
             title={maximized ? "Restore Down" : "Maximize"}
             aria-label={maximized ? "Restore window" : "Maximize window"}
@@ -174,6 +186,7 @@ export function TitleBar({
           </button>
           <button
             type="button"
+            onMouseDown={(e) => e.stopPropagation()}
             onClick={() => void getCurrentWindow().close()}
             title="Close"
             aria-label="Close window"

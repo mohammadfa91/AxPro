@@ -11,7 +11,11 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { UpdateCheckResult, UpdateDownloadProgress } from "../api/axpro";
-import { downloadAndLaunchUpdate } from "../api/axpro";
+import {
+  AXPRO_GITHUB_RELEASES_URL,
+  downloadAndLaunchUpdate,
+  openExternalUrl,
+} from "../api/axpro";
 
 interface UpdateModalProps {
   open: boolean;
@@ -177,6 +181,12 @@ export function UpdateModal({
                   </span>
                 )}
               </div>
+              {!hasInstaller && (
+                <div className="text-[11px] text-amber-200 bg-amber-950/50 border border-amber-700/50 rounded-lg p-2">
+                  The Windows installer for v{updateInfo.latest_version} is still uploading or not
+                  attached yet. Open the GitHub Release Page to check its build progress.
+                </div>
+              )}
               {updateInfo.release_notes.trim() && (
                 <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap font-sans text-[11px] text-neutral-300 bg-neutral-950/60 border border-neutral-800 rounded-lg p-2.5">
                   {updateInfo.release_notes.trim()}
@@ -220,15 +230,17 @@ export function UpdateModal({
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <a
-              href={updateInfo?.release_url ?? "https://github.com/mohammadfa91/AxPro/releases"}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 text-neutral-400 hover:text-sky-300"
+            <button
+              type="button"
+              onClick={() => {
+                const targetUrl = updateInfo?.release_url || AXPRO_GITHUB_RELEASES_URL;
+                void openExternalUrl(targetUrl).catch((err) => setDownloadError(String(err)));
+              }}
+              className="inline-flex items-center gap-1.5 text-neutral-300 hover:text-sky-300 cursor-pointer"
             >
               <ExternalLink className="w-3.5 h-3.5" />
               <span>GitHub Release Page</span>
-            </a>
+            </button>
 
             <div className="flex items-center gap-2">
               {updateInfo && hasInstaller && (

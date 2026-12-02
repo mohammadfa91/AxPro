@@ -538,6 +538,51 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
     }
 }
 
+fn is_allowed_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    (trimmed == "https://github.com/mohammadfa91/AxPro"
+        || trimmed.starts_with("https://github.com/mohammadfa91/AxPro/"))
+        && trimmed.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, ':' | '/' | '.' | '-' | '_' | '#' | '?' | '=')
+        })
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim().to_string();
+    if !is_allowed_external_url(&trimmed) {
+        return Err("Blocked untrusted external URL".to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", &trimmed]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        return Ok(());
+    }
+}
+
 fn sanitize_exe_filename(name: &str) -> Option<String> {
     let base = Path::new(name).file_name()?.to_str()?;
     let clean: String = base
@@ -562,6 +607,65 @@ fn get_app_version(app: tauri::AppHandle) -> String {
     app.package_info().version.to_string()
 }
 
+async fn check_updates_via_web_redirect(
+    client: &reqwest::Client,
+    current_version: &str,
+) -> Result<UpdateCheckResult, String> {
+    let resp = client
+        .get("https://github.com/mohammadfa91/AxPro/releases/latest")
+        .send()
+        .await
+        .map_err(|e| format!("GitHub web fallback failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub releases page returned HTTP {}", resp.status()));
+    }
+
+    let final_url = resp.url().as_str().to_string();
+    let tag_part = final_url
+        .split("/releases/tag/")
+        .nth(1)
+        .and_then(|s| s.split(['?', '#', '/']).next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let Some(tag_name) = tag_part else {
+        return Ok(UpdateCheckResult {
+            current_version: current_version.to_string(),
+            latest_version: current_version.to_string(),
+            update_available: false,
+            release_url: "https://github.com/mohammadfa91/AxPro/releases".to_string(),
+            release_notes: String::new(),
+            published_at: String::new(),
+            asset_name: None,
+            asset_url: None,
+            asset_size: None,
+        });
+    };
+
+    let latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
+    let exe_name = format!("AxPro_{latest_version}_x64-setup.exe");
+    let expected_asset_url = format!(
+        "https://github.com/mohammadfa91/AxPro/releases/download/{tag_name}/{exe_name}"
+    );
+    let has_asset = match client.head(&expected_asset_url).send().await {
+        Ok(r) => r.status().is_success(),
+        Err(_) => false,
+    };
+
+    Ok(UpdateCheckResult {
+        update_available: is_newer_version(&latest_version, current_version),
+        current_version: current_version.to_string(),
+        latest_version,
+        release_url: final_url,
+        release_notes: String::new(),
+        published_at: String::new(),
+        asset_name: if has_asset { Some(exe_name) } else { None },
+        asset_url: if has_asset { Some(expected_asset_url) } else { None },
+        asset_size: None,
+    })
+}
+
 #[tauri::command]
 async fn check_for_updates(app: tauri::AppHandle) -> Result<UpdateCheckResult, String> {
     let current_version = app.package_info().version.to_string();
@@ -571,21 +675,37 @@ async fn check_for_updates(app: tauri::AppHandle) -> Result<UpdateCheckResult, S
         .build()
         .map_err(|e| format!("Failed to initialize updater client: {e}"))?;
 
-    let resp = client
+    let api_res = client
         .get("https://api.github.com/repos/mohammadfa91/AxPro/releases/latest")
         .header("Accept", "application/vnd.github+json")
         .send()
-        .await
-        .map_err(|e| format!("Network request failed: {e}"))?;
+        .await;
 
-    if !resp.status().is_success() {
-        return Err(format!("GitHub update check returned HTTP {}", resp.status()));
-    }
+    let resp = match api_res {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            if let Ok(fallback) = check_updates_via_web_redirect(&client, &current_version).await {
+                return Ok(fallback);
+            }
+            return Err(format!("GitHub update check returned HTTP {}", r.status()));
+        }
+        Err(api_err) => {
+            if let Ok(fallback) = check_updates_via_web_redirect(&client, &current_version).await {
+                return Ok(fallback);
+            }
+            return Err(format!("Network request failed: {api_err}"));
+        }
+    };
 
-    let payload: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse release metadata: {e}"))?;
+    let payload: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => {
+            if let Ok(fallback) = check_updates_via_web_redirect(&client, &current_version).await {
+                return Ok(fallback);
+            }
+            return Err(format!("Failed to parse release metadata: {e}"));
+        }
+    };
 
     let tag_name = payload
         .get("tag_name")
@@ -884,6 +1004,7 @@ pub fn run() {
             pick_folder,
             get_engine_status,
             get_app_version,
+            open_external_url,
             check_for_updates,
             download_and_launch_update,
             install_python_engine,

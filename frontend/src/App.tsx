@@ -1,6 +1,33 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Columns2,
+  Contrast,
+  Copy,
+  Crop,
+  ExternalLink,
+  FilePlus2,
+  FolderOpen,
+  HelpCircle,
+  ImagePlus,
+  Layers,
+  Maximize,
+  Paintbrush,
+  Redo2,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Sparkles,
+  Trash2,
+  Undo2,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AIDownloadInfo,
@@ -19,6 +46,8 @@ import type {
   UpdateCheckResult,
 } from "./api/axpro";
 import {
+  AXPRO_GITHUB_RELEASES_URL,
+  AXPRO_GITHUB_REPO_URL,
   checkForUpdates,
   dataUrlByteSize,
   engineBaseUrl,
@@ -33,6 +62,7 @@ import {
   inspectDroppedPaths,
   isTauriRuntime,
   NATIVE_EXPORT_FORMATS,
+  openExternalUrl,
   openPath,
   parentDirOf,
   pickFolder,
@@ -42,6 +72,7 @@ import {
   transformEngineImage,
 } from "./api/axpro";
 import { BatchModal } from "./components/BatchModal";
+import { ContextMenu, type ContextMenuEntry } from "./components/ContextMenu";
 import { DiagnosticsModal } from "./components/DiagnosticsModal";
 import { EditStatusBar } from "./components/EditStatusBar";
 import { EditToolDock } from "./components/EditToolDock";
@@ -282,10 +313,15 @@ export default function App() {
   const [activeBatchJob, setActiveBatchJob] = useState<BatchJobStatus | null>(null);
   const [helpModalOpen, setHelpModalOpen] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.1.1");
+  const [appVersion, setAppVersion] = useState("0.1.3");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    items: ContextMenuEntry[];
+  } | null>(null);
   const [inspectIdx, setInspectIdx] = useState<number | null>(null);
   const [inspectFormat, setInspectFormat] = useState("png");
   const [inspectQuality, setInspectQuality] = useState(92);
@@ -1852,6 +1888,293 @@ export default function App() {
         });
     }
   }, [studioOpen, paneCount, panes, engine]);
+  const handleAppContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target;
+    if (
+      target instanceof HTMLElement &&
+      target.closest('input, textarea, select, [contenteditable="true"]')
+    ) {
+      return;
+    }
+
+    e.preventDefault();
+    const sess = activePane.editSession;
+    const canUndoActive =
+      Boolean(sess && (sess.undoStack.length > 0 || Boolean(sess.floating))) ||
+      activePane.historyIndex > 0;
+    const canRedoActive =
+      Boolean(sess && sess.redoStack.length > 0) ||
+      (activePane.historyIndex >= 0 && activePane.historyIndex < activePane.history.length - 1);
+
+    const items: ContextMenuEntry[] = [];
+
+    if (studioOpen && sess && (sess.floating || sess.selection)) {
+      if (sess.floating) {
+        items.push({
+          id: "ctx-done-floating",
+          label: "Done (Commit Move)",
+          shortcut: "Enter",
+          icon: Check,
+          active: true,
+          onSelect: () =>
+            handleUpdateEditSession(activePaneIndex, commitFloatingSelection(sess, true)),
+        });
+        items.push({
+          id: "ctx-revert-floating",
+          label: "Revert Move",
+          icon: RotateCcw,
+          onSelect: () =>
+            handleUpdateEditSession(activePaneIndex, cancelFloatingSelection(sess)),
+        });
+      } else if (sess.selection) {
+        items.push({
+          id: "ctx-crop-sel",
+          label: "Crop to Selection",
+          shortcut: "Ctrl+Shift+X",
+          icon: Crop,
+          onSelect: () =>
+            handleUpdateEditSession(
+              activePaneIndex,
+              cropSessionToSelection(commitFloatingSelection(sess, false)),
+            ),
+        });
+        items.push({
+          id: "ctx-invert-sel",
+          label: "Invert Selection",
+          shortcut: "Ctrl+I",
+          icon: Contrast,
+          onSelect: () =>
+            handleUpdateEditSession(activePaneIndex, {
+              ...sess,
+              selection: invertSelection(sess.width, sess.height, sess.selection),
+              revision: sess.revision + 1,
+            }),
+        });
+      }
+      items.push({
+        id: "ctx-clear-sel",
+        label: "Clear Selected Pixels",
+        shortcut: "Del",
+        icon: Trash2,
+        danger: true,
+        onSelect: () => handleUpdateEditSession(activePaneIndex, clearSelectionPixels(sess)),
+      });
+      items.push({
+        id: "ctx-deselect",
+        label: "Deselect",
+        shortcut: "Ctrl+D",
+        icon: X,
+        onSelect: () =>
+          handleUpdateEditSession(activePaneIndex, commitFloatingSelection(sess, true)),
+      });
+      items.push({ type: "separator" });
+    }
+
+    if (activeEntry) {
+      items.push(
+        {
+          id: "ctx-fit",
+          label: "Fit to Window",
+          shortcut: "F",
+          icon: Maximize,
+          onSelect: () => applyZoomFactor("fit"),
+        },
+        {
+          id: "ctx-actual",
+          label: "Actual Size (100%)",
+          shortcut: "1",
+          icon: Maximize,
+          onSelect: () => applyZoomFactor("actual"),
+        },
+        {
+          id: "ctx-zoom-in",
+          label: "Zoom In",
+          shortcut: "+",
+          icon: ZoomIn,
+          onSelect: () => applyZoomFactor(1.2),
+        },
+        {
+          id: "ctx-zoom-out",
+          label: "Zoom Out",
+          shortcut: "-",
+          icon: ZoomOut,
+          onSelect: () => applyZoomFactor(1 / 1.2),
+        },
+        { type: "separator" },
+        {
+          id: "ctx-copy",
+          label: "Copy Image",
+          shortcut: "Ctrl+C",
+          icon: Copy,
+          onSelect: () => void handleCopyImage(false),
+        },
+        ...(canUndoActive || canRedoActive
+          ? [
+              {
+                id: "ctx-undo",
+                label: "Undo",
+                shortcut: "Ctrl+Z",
+                icon: Undo2,
+                disabled: !canUndoActive,
+                onSelect: handleUndo,
+              } satisfies ContextMenuEntry,
+              {
+                id: "ctx-redo",
+                label: "Redo",
+                shortcut: "Ctrl+Y",
+                icon: Redo2,
+                disabled: !canRedoActive,
+                onSelect: handleRedo,
+              } satisfies ContextMenuEntry,
+            ]
+          : []),
+        {
+          id: "ctx-studio",
+          label: studioOpen ? "Exit Edit Studio" : "Enter Edit Studio",
+          shortcut: "E",
+          icon: Paintbrush,
+          active: studioOpen,
+          disabled: activeIsNewImage && studioOpen,
+          onSelect: () => setStudioOpen((v) => (activeIsNewImage ? true : !v)),
+        },
+        {
+          id: "ctx-save",
+          label: "Save",
+          shortcut: "Ctrl+S",
+          icon: Save,
+          onSelect: () => void handleSavePane(activePaneIndex),
+        },
+        {
+          id: "ctx-save-as",
+          label: "Save As...",
+          shortcut: "Ctrl+Shift+S",
+          icon: Save,
+          onSelect: () => {
+            setSaveSuggestSame(false);
+            setSaveModalOpen(true);
+          },
+        },
+      );
+
+      if (activePaneFiles.length > 1) {
+        items.push(
+          { type: "separator" },
+          {
+            id: "ctx-prev",
+            label: "Previous Image",
+            shortcut: "Left",
+            icon: ChevronLeft,
+            onSelect: handlePrev,
+          },
+          {
+            id: "ctx-next",
+            label: "Next Image",
+            shortcut: "Right",
+            icon: ChevronRight,
+            onSelect: handleNext,
+          },
+        );
+      }
+
+      if (canCurtain || paneCount > 1) {
+        items.push(
+          { type: "separator" },
+          ...(canCurtain
+            ? [
+                {
+                  id: "ctx-curtain",
+                  label: curtainMode ? "Disable Compare Curtain" : "Compare Curtain (A | B)",
+                  shortcut: "B",
+                  icon: Columns2,
+                  active: curtainMode,
+                  onSelect: handleToggleCurtain,
+                } satisfies ContextMenuEntry,
+              ]
+            : []),
+          ...(paneCount > 1
+            ? [
+                {
+                  id: "ctx-sync",
+                  label: syncPanZoom ? "Disable Sync Pan & Zoom" : "Sync Pan & Zoom",
+                  shortcut: "S",
+                  icon: Layers,
+                  active: syncPanZoom,
+                  onSelect: handleToggleSync,
+                } satisfies ContextMenuEntry,
+              ]
+            : []),
+        );
+      }
+
+      items.push(
+        { type: "separator" },
+        {
+          id: "ctx-close-pane",
+          label: "Close View",
+          icon: X,
+          danger: true,
+          onSelect: () => requestClearPane(activePaneIndex),
+        },
+      );
+    }
+
+    if (items.length > 0) {
+      items.push({ type: "separator" });
+    }
+
+    items.push(
+      {
+        id: "ctx-open-files",
+        label: "Open Image(s)...",
+        shortcut: "Ctrl+O",
+        icon: ImagePlus,
+        onSelect: () => void handleOpenFiles(),
+      },
+      {
+        id: "ctx-open-folder",
+        label: "Open Folder...",
+        shortcut: "Ctrl+Shift+O",
+        icon: FolderOpen,
+        onSelect: () => void handleOpenFolder(),
+      },
+      {
+        id: "ctx-new-image",
+        label: "New Blank Canvas...",
+        icon: FilePlus2,
+        onSelect: () => requestNewImage(),
+      },
+      { type: "separator" },
+      {
+        id: "ctx-updates",
+        label: updateInfo?.update_available
+          ? `Update Available (v${updateInfo.latest_version})`
+          : "Check for Updates...",
+        icon: updateInfo?.update_available ? Sparkles : RefreshCw,
+        active: Boolean(updateInfo?.update_available),
+        onSelect: () => {
+          setUpdateModalOpen(true);
+          if (!checkingUpdates) void handleCheckUpdates(false);
+        },
+      },
+      {
+        id: "ctx-github",
+        label: "Open GitHub Page",
+        icon: ExternalLink,
+        onSelect: () =>
+          void openExternalUrl(updateInfo?.release_url || AXPRO_GITHUB_REPO_URL || AXPRO_GITHUB_RELEASES_URL),
+      },
+      {
+        id: "ctx-help",
+        label: "Shortcuts & Diagnostics",
+        shortcut: "F1",
+        icon: HelpCircle,
+        onSelect: () => setHelpModalOpen(true),
+      },
+    );
+
+    setContextMenu({ x: e.clientX, y: e.clientY, items });
+  };
+
   const gridClass =
     layout === "1"
       ? "grid-cols-1 grid-rows-1"
@@ -1864,7 +2187,10 @@ export default function App() {
             : "grid-cols-3 grid-rows-2";
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-neutral-950 text-neutral-100 overflow-hidden">
+    <div
+      onContextMenu={handleAppContextMenu}
+      className="h-screen w-screen flex flex-col bg-neutral-950 text-neutral-100 overflow-hidden"
+    >
       <TitleBar
         activeEntry={activeEntry}
         studioOpen={studioOpen}
@@ -1875,7 +2201,7 @@ export default function App() {
         latestVersion={updateInfo?.latest_version}
         onOpenUpdateModal={() => {
           setUpdateModalOpen(true);
-          if (!updateInfo) void handleCheckUpdates(false);
+          if (!checkingUpdates) void handleCheckUpdates(false);
         }}
       />
       <TopToolbar
@@ -2427,6 +2753,15 @@ export default function App() {
         onCheckNow={() => handleCheckUpdates(false)}
         onClose={() => setUpdateModalOpen(false)}
       />
+
+      {contextMenu && (
+        <ContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          items={contextMenu.items}
+          onClose={() => setContextMenu(null)}
+        />
+      )}
     </div>
   );
 }

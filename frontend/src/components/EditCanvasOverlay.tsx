@@ -915,6 +915,19 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     if (e.button === 1 || isPanPassive) return;
     if (e.button !== 0 && e.button !== 2) return;
 
+    const t = toolSettings.tool;
+    const isSelectTool =
+      t === "select_rect" || t === "select_ellipse" || t === "select_lasso" || t === "wand";
+    const usesRightClickAction =
+      (e.altKey && !isSelectTool) ||
+      t === "brush" ||
+      t === "pencil" ||
+      t === "eraser" ||
+      t === "bucket" ||
+      t === "eyedropper" ||
+      t === "shape";
+    if (e.button === 2 && !usesRightClickAction) return;
+
     const imageBox = imageBoxRef.current;
     if (!imageBox) return;
     e.stopPropagation();
@@ -922,10 +935,6 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     const { x, y } = toImageCoords(e.clientX, e.clientY, imageBox, session.width, session.height);
     const inBounds = x >= 0 && y >= 0 && x < session.width && y < session.height;
     const targetColorSlot = e.button === 2 ? "secondary" : "primary";
-
-    const t = toolSettings.tool;
-    const isSelectTool =
-      t === "select_rect" || t === "select_ellipse" || t === "select_lasso" || t === "wand";
 
     if (t === "eyedropper" || (e.altKey && !isSelectTool)) {
       if (!inBounds && (session.selection || session.floating)) {
@@ -1423,7 +1432,20 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     <div
       ref={containerOverlayRef}
       onContextMenu={(e) => {
-        if (!isPanPassive) e.preventDefault();
+        const t = toolSettings.tool;
+        const usesRightClickTool =
+          !isPanPassive &&
+          (e.altKey ||
+            t === "brush" ||
+            t === "pencil" ||
+            t === "eraser" ||
+            t === "bucket" ||
+            t === "eyedropper" ||
+            t === "shape");
+        if (usesRightClickTool) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
       }}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}

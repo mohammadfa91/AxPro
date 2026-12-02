@@ -1,7 +1,22 @@
-import { Check, Copy, Cpu, HardDrive, Keyboard, Terminal, Trash2, X } from "lucide-react";
+import {
+  Check,
+  Copy,
+  Cpu,
+  ExternalLink,
+  HardDrive,
+  Keyboard,
+  Terminal,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 import type { AIStatusResponse, EngineHealth, EngineStatus } from "../api/axpro";
-import { deleteAIModel, fetchEngineHealth } from "../api/axpro";
+import {
+  AXPRO_GITHUB_REPO_URL,
+  deleteAIModel,
+  fetchEngineHealth,
+  openExternalUrl,
+} from "../api/axpro";
 import { GeminiKeyBox } from "./GeminiKeyBox";
 
 interface DiagnosticsModalProps {
@@ -113,10 +128,19 @@ export function DiagnosticsModal({
                 <span>Engine Diagnostics</span>
               </div>
               <div className="space-y-1.5 text-[11px]">
-                <div className="flex justify-between items-center">
+                <div className="flex justify-between items-center gap-2">
                   <span className="text-neutral-400">AxPro App Version</span>
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-neutral-200">v{appVersion ?? "0.1.1"}</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono text-neutral-200">v{appVersion ?? "0.1.3"}</span>
+                    <button
+                      type="button"
+                      onClick={() => void openExternalUrl(AXPRO_GITHUB_REPO_URL)}
+                      title="Open AxPro GitHub repository"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-[10px] font-medium text-neutral-200 cursor-pointer"
+                    >
+                      <ExternalLink className="w-2.5 h-2.5" />
+                      <span>GitHub</span>
+                    </button>
                     {onCheckUpdates && (
                       <button
                         type="button"
