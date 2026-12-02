@@ -115,14 +115,34 @@ impl WindowStateTracker {
                 }
             }
 
+            let _ = win.show();
             if saved.maximized {
                 let _ = win.maximize();
             } else {
                 let _ = win.unmaximize();
             }
-        }
 
-        self.restoring.store(false, Ordering::SeqCst);
+            // Re-assert maximize on the live Win32 loop and release startup guard after initial layout settles
+            let win_retry = win.clone();
+            let tracker_latch = self.restoring.clone();
+            let want_max = saved.maximized;
+            std::thread::spawn(move || {
+                if want_max {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    let win_main = win_retry.clone();
+                    let _ = win_retry.run_on_main_thread(move || {
+                        if !win_main.is_maximized().unwrap_or(false) {
+                            let _ = win_main.maximize();
+                        }
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                tracker_latch.store(false, Ordering::SeqCst);
+            });
+        } else {
+            let _ = win.show();
+            self.restoring.store(false, Ordering::SeqCst);
+        }
 
         let tracker = self.clone();
         let win_clone = win.clone();
@@ -131,7 +151,12 @@ impl WindowStateTracker {
                 if tracker.restoring.load(Ordering::Relaxed) {
                     return;
                 }
+                let prev_max = tracker.state.lock().map(|g| g.maximized).unwrap_or(false);
                 tracker.capture_from_window(&win_clone);
+                let cur_max = tracker.state.lock().map(|g| g.maximized).unwrap_or(false);
+                if prev_max != cur_max {
+                    tracker.flush();
+                }
             }
             WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
                 tracker.capture_from_window(&win_clone);

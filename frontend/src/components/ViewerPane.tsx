@@ -452,12 +452,31 @@ export function ViewerPane({
           {entry && onClearPane && (
             <button
               onClick={onClearPane}
-              title="Clear Pane"
+              title="Close Pane"
               className="pointer-events-auto p-1 rounded-md bg-neutral-950/80 hover:bg-neutral-800 border border-neutral-800 text-neutral-400 hover:text-neutral-100 cursor-pointer shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           )}
+        </div>
+      )}
+
+      {/* Single-View Close Button */}
+      {!showPaneChrome && entry && onClearPane && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute top-2.5 right-2.5 z-20"
+        >
+          <button
+            type="button"
+            onClick={onClearPane}
+            title="Close Image"
+            aria-label="Close Image"
+            className="flex items-center gap-1 px-2 py-1 rounded-md bg-neutral-950/85 hover:bg-neutral-800 border border-neutral-800 text-[11px] text-neutral-300 hover:text-white shadow-lg backdrop-blur cursor-pointer transition-colors"
+          >
+            <X className="w-3.5 h-3.5" />
+            <span>Close</span>
+          </button>
         </div>
       )}
 

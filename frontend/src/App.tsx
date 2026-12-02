@@ -237,12 +237,16 @@ export default function App() {
   const [imageInfo, setImageInfo] = useState<ImageInfo | null>(null);
   const [backdrop, setBackdrop] = useState<BackdropMode>("checker-dark");
   const [newModalOpen, setNewModalOpen] = useState(false);
-  const [pendingUnsaved, setPendingUnsaved] = useState<
-    { kind: "pane"; paneIndex: number } | { kind: "app"; dirtyIndices: number[] } | null
-  >(null);
-  const continueAfterSaveRef = useRef<
-    { kind: "pane"; paneIndex: number } | { kind: "app"; dirtyIndices: number[] } | null
-  >(null);
+  type PendingUnsavedAction =
+    | { kind: "pane"; paneIndex: number }
+    | { kind: "app"; dirtyIndices: number[] }
+    | { kind: "new_image"; paneIndex: number }
+    | { kind: "open_files"; paneIndex: number }
+    | { kind: "open_folder"; paneIndex: number }
+    | { kind: "select_entry"; paneIndex: number; entry: ImageEntry; files?: ImageEntry[] }
+    | { kind: "drop_paths"; paneIndex: number; paths: string[] };
+  const [pendingUnsaved, setPendingUnsaved] = useState<PendingUnsavedAction | null>(null);
+  const continueAfterSaveRef = useRef<PendingUnsavedAction | null>(null);
   const allowCloseOnceRef = useRef(false);
   const [studioOpen, setStudioOpen] = useState(false);
   const [studioBusy, setStudioBusy] = useState(false);
@@ -305,8 +309,19 @@ export default function App() {
   panesRef.current = panes;
   const hydratingRef = useRef<Set<string>>(new Set());
 
-  const isPaneDirty = (pane: PaneState): boolean =>
-    Boolean(pane.entry && (pane.editSession?.dirty || pane.historyIndex !== pane.savedHistoryIndex));
+  const isNewImageEntry = (entry?: ImageEntry | null): boolean =>
+    Boolean(entry && entry.path.startsWith("untitled://") && !entry.originPath);
+
+  const isPaneDirty = (pane?: PaneState | null): boolean =>
+    Boolean(
+      pane?.entry &&
+        (pane.editSession?.dirty ||
+          pane.editSession?.floating ||
+          pane.historyIndex !== pane.savedHistoryIndex ||
+          isNewImageEntry(pane.entry)),
+    );
+
+  const activeIsNewImage = isNewImageEntry(activePane.entry);
 
   const findEntryIndexInPane = (pane: PaneState): number => {
     if (!pane.entry || pane.files.length === 0) return -1;
@@ -587,6 +602,11 @@ export default function App() {
               setActivePaneIndex(hovered);
             }
             const dropped = event.payload.paths ?? [];
+            if (dropped.length === 0) return;
+            if (isPaneDirty(panesRef.current[targetIdx])) {
+              setPendingUnsaved({ kind: "drop_paths", paneIndex: targetIdx, paths: dropped });
+              return;
+            }
             if (dropped.length > 1) {
               const entries = await inspectDroppedPaths(dropped);
               if (entries.length > 1) {
@@ -772,10 +792,9 @@ export default function App() {
     };
   }, [activeEntry, engine]);
 
-  const handleOpenFiles = useCallback(
-    async (targetPaneIdx?: number) => {
+  const openFilesImmediate = useCallback(
+    async (paneIdx: number) => {
       if (!isTauriRuntime()) return;
-      const paneIdx = targetPaneIdx ?? activePaneIndex;
       setActivePaneIndex(paneIdx);
       const picked = await pickImageFiles();
       if (picked.length === 1) {
@@ -784,18 +803,59 @@ export default function App() {
         populateMultipleEntries(picked);
       }
     },
-    [loadTargetPath, activePaneIndex, populateMultipleEntries],
+    [loadTargetPath, populateMultipleEntries],
+  );
+
+  const openFolderImmediate = useCallback(
+    async (paneIdx: number) => {
+      if (!isTauriRuntime()) return;
+      setActivePaneIndex(paneIdx);
+      const picked = await pickFolder();
+      if (picked) await loadTargetPath(picked, paneIdx);
+    },
+    [loadTargetPath],
+  );
+
+  const handleOpenFiles = useCallback(
+    async (targetPaneIdx?: number) => {
+      if (!isTauriRuntime()) return;
+      const paneIdx = targetPaneIdx ?? activePaneIndex;
+      if (isPaneDirty(panesRef.current[paneIdx])) {
+        setActivePaneIndex(paneIdx);
+        setPendingUnsaved({ kind: "open_files", paneIndex: paneIdx });
+        return;
+      }
+      await openFilesImmediate(paneIdx);
+    },
+    [activePaneIndex, openFilesImmediate],
   );
 
   const handleOpenFolder = useCallback(
     async (targetPaneIdx?: number) => {
       if (!isTauriRuntime()) return;
       const paneIdx = targetPaneIdx ?? activePaneIndex;
-      setActivePaneIndex(paneIdx);
-      const picked = await pickFolder();
-      if (picked) await loadTargetPath(picked, paneIdx);
+      if (isPaneDirty(panesRef.current[paneIdx])) {
+        setActivePaneIndex(paneIdx);
+        setPendingUnsaved({ kind: "open_folder", paneIndex: paneIdx });
+        return;
+      }
+      await openFolderImmediate(paneIdx);
     },
-    [loadTargetPath, activePaneIndex],
+    [activePaneIndex, openFolderImmediate],
+  );
+
+  const requestNewImage = useCallback(
+    (targetPaneIdx?: number) => {
+      const paneIdx = targetPaneIdx ?? activePaneIndex;
+      if (isPaneDirty(panesRef.current[paneIdx])) {
+        setActivePaneIndex(paneIdx);
+        setPendingUnsaved({ kind: "new_image", paneIndex: paneIdx });
+        return;
+      }
+      setActivePaneIndex(paneIdx);
+      setNewModalOpen(true);
+    },
+    [activePaneIndex],
   );
 
   const stepPaneFile = useCallback(
@@ -806,7 +866,13 @@ export default function App() {
       if (idx < 0) return;
       const nextIdx = idx + delta;
       if (nextIdx < 0 || nextIdx >= pane.files.length) return;
-      setPaneEntry(paneIdx, pane.files[nextIdx]);
+      const targetEntry = pane.files[nextIdx];
+      if (isPaneDirty(pane)) {
+        setActivePaneIndex(paneIdx);
+        setPendingUnsaved({ kind: "select_entry", paneIndex: paneIdx, entry: targetEntry });
+        return;
+      }
+      setPaneEntry(paneIdx, targetEntry);
     },
     [panes, setPaneEntry],
   );
@@ -889,26 +955,85 @@ export default function App() {
     [activePaneIndex, syncPanZoom, layout],
   );
 
+  const runPendingUnsavedAction = useCallback(
+    async (pendingClose: {
+      kind: string;
+      paneIndex?: number;
+      dirtyIndices?: number[];
+      entry?: ImageEntry;
+      files?: ImageEntry[];
+      paths?: string[];
+    }) => {
+      switch (pendingClose.kind) {
+        case "pane":
+          if (typeof pendingClose.paneIndex === "number") {
+            setPaneEntry(pendingClose.paneIndex, null);
+          }
+          break;
+        case "new_image":
+          if (typeof pendingClose.paneIndex === "number") {
+            setActivePaneIndex(pendingClose.paneIndex);
+          }
+          setNewModalOpen(true);
+          break;
+        case "open_files":
+          await openFilesImmediate(pendingClose.paneIndex ?? activePaneIndex);
+          break;
+        case "open_folder":
+          await openFolderImmediate(pendingClose.paneIndex ?? activePaneIndex);
+          break;
+        case "select_entry":
+          if (typeof pendingClose.paneIndex === "number" && pendingClose.entry) {
+            setPaneEntry(pendingClose.paneIndex, pendingClose.entry, pendingClose.files);
+          }
+          break;
+        case "drop_paths": {
+          const paths = pendingClose.paths ?? [];
+          const targetIdx = pendingClose.paneIndex ?? activePaneIndex;
+          if (paths.length > 1) {
+            const entries = await inspectDroppedPaths(paths);
+            if (entries.length > 1) {
+              populateMultipleEntries(entries);
+              break;
+            }
+          }
+          if (paths[0]) {
+            await loadTargetPathRef.current(paths[0], targetIdx);
+          }
+          break;
+        }
+        case "app":
+          allowCloseOnceRef.current = true;
+          void getCurrentWindow().close();
+          break;
+      }
+    },
+    [
+      activePaneIndex,
+      openFilesImmediate,
+      openFolderImmediate,
+      populateMultipleEntries,
+      setPaneEntry,
+    ],
+  );
+
   const finalizePendingCloseAfterSave = useCallback(
     (savedPaneIdx: number) => {
       const pendingClose = continueAfterSaveRef.current;
       continueAfterSaveRef.current = null;
       if (!pendingClose) return true;
-      if (pendingClose.kind === "pane") {
-        setPaneEntry(pendingClose.paneIndex, null);
-        return true;
+      if (pendingClose.kind === "app") {
+        const remaining = pendingClose.dirtyIndices.filter((i) => i !== savedPaneIdx);
+        if (remaining.length > 0) {
+          setActivePaneIndex(remaining[0]);
+          setPendingUnsaved({ kind: "app", dirtyIndices: remaining });
+          return true;
+        }
       }
-      const remaining = pendingClose.dirtyIndices.filter((i) => i !== savedPaneIdx);
-      if (remaining.length === 0) {
-        allowCloseOnceRef.current = true;
-        void getCurrentWindow().close();
-      } else {
-        setActivePaneIndex(remaining[0]);
-        setPendingUnsaved({ kind: "app", dirtyIndices: remaining });
-      }
+      void runPendingUnsavedAction(pendingClose);
       return true;
     },
-    [setPaneEntry],
+    [runPendingUnsavedAction],
   );
 
   const handleSavePane = useCallback(
@@ -1396,7 +1521,7 @@ export default function App() {
       }
       if (e.ctrlKey && e.key.toLowerCase() === "n") {
         e.preventDefault();
-        setNewModalOpen(true);
+        requestNewImage();
         return;
       }
       if (e.ctrlKey && e.key.toLowerCase() === "z" && e.shiftKey) {
@@ -1490,7 +1615,7 @@ export default function App() {
         case "e":
         case "E":
           e.preventDefault();
-          setStudioOpen((v) => !v);
+          setStudioOpen((v) => (activeIsNewImage ? true : !v));
           break;
         default: {
           if (studioOpen) {
@@ -1533,6 +1658,8 @@ export default function App() {
     activePane.previewDataUrl,
     activePane.overlays.length,
     activePaneIndex,
+    activeIsNewImage,
+    requestNewImage,
     handleExitPreview,
     handleOpenFiles,
     handleOpenFolder,
@@ -1656,8 +1783,16 @@ export default function App() {
       objectUrl: dataUrl,
     };
     setPaneEntry(activePaneIndex, entry, [entry]);
+    setStudioOpen(true);
     setNewModalOpen(false);
   };
+
+  // In New Image mode (`untitled://`), force Studio Edit panels (left dock + top options) open
+  useEffect(() => {
+    if (activeIsNewImage && !studioOpen) {
+      setStudioOpen(true);
+    }
+  }, [activeIsNewImage, studioOpen]);
 
   const paneCount = visiblePaneCount(layout);
 
@@ -1762,7 +1897,7 @@ export default function App() {
         copySuccess={copySuccess}
         saveSuccess={saveSuccess}
         isDirty={isPaneDirty(activePane)}
-        onNewFile={() => setNewModalOpen(true)}
+        onNewFile={() => requestNewImage()}
         onOpenFile={() => void handleOpenFiles()}
         onOpenFolder={() => void handleOpenFolder()}
         onSave={() => void handleSavePane(activePaneIndex)}
@@ -1781,7 +1916,7 @@ export default function App() {
         onToggleSync={handleToggleSync}
         onToggleCurtain={handleToggleCurtain}
         onCopyImage={() => void handleCopyImage()}
-        onToggleStudio={() => setStudioOpen((v) => !v)}
+        onToggleStudio={() => setStudioOpen((v) => (activeIsNewImage ? true : !v))}
       />
 
       {studioOpen && (
@@ -2072,7 +2207,13 @@ export default function App() {
         paneLabel={PANE_LABELS[activePaneIndex]}
         showPaneBadge={paneCount > 1}
         engine={engine}
-        onSelect={(item) => setPaneEntry(activePaneIndex, item)}
+        onSelect={(item) => {
+          if (isPaneDirty(activePane)) {
+            setPendingUnsaved({ kind: "select_entry", paneIndex: activePaneIndex, entry: item });
+            return;
+          }
+          setPaneEntry(activePaneIndex, item);
+        }}
       />
 
       <NewImageModal
@@ -2089,12 +2230,12 @@ export default function App() {
       <UnsavedChangesModal
         open={pendingUnsaved !== null}
         targetDescription={
-          pendingUnsaved?.kind === "pane"
-            ? `Pane ${PANE_LABELS[pendingUnsaved.paneIndex]} (${panes[pendingUnsaved.paneIndex]?.entry?.name ?? "Image"})`
-            : pendingUnsaved?.kind === "app"
-              ? pendingUnsaved.dirtyIndices.length > 1
-                ? `${pendingUnsaved.dirtyIndices.length} open panes`
-                : `Pane ${PANE_LABELS[pendingUnsaved.dirtyIndices[0]]} (${panes[pendingUnsaved.dirtyIndices[0]]?.entry?.name ?? "Image"})`
+          pendingUnsaved?.kind === "app"
+            ? pendingUnsaved.dirtyIndices.length > 1
+              ? `${pendingUnsaved.dirtyIndices.length} open panes`
+              : `Pane ${PANE_LABELS[pendingUnsaved.dirtyIndices[0]]} (${panes[pendingUnsaved.dirtyIndices[0]]?.entry?.name ?? "Image"})`
+            : pendingUnsaved
+              ? `Pane ${PANE_LABELS[pendingUnsaved.paneIndex]} (${panes[pendingUnsaved.paneIndex]?.entry?.name ?? "Image"})`
               : "This document"
         }
         onCancel={() => {
@@ -2106,18 +2247,13 @@ export default function App() {
           setPendingUnsaved(null);
           continueAfterSaveRef.current = null;
           if (!pending) return;
-          if (pending.kind === "pane") {
-            setPaneEntry(pending.paneIndex, null);
-            return;
-          }
-          allowCloseOnceRef.current = true;
-          void getCurrentWindow().close();
+          void runPendingUnsavedAction(pending);
         }}
         onSave={() => {
           const pending = pendingUnsaved;
           if (!pending) return;
           const targetIdx =
-            pending.kind === "pane" ? pending.paneIndex : pending.dirtyIndices[0];
+            pending.kind === "app" ? pending.dirtyIndices[0] : pending.paneIndex;
           continueAfterSaveRef.current = pending;
           setPendingUnsaved(null);
           void handleSavePane(targetIdx);
