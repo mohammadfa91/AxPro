@@ -156,6 +156,75 @@ export function invertSelection(
   };
 }
 
+/**
+ * Translates an EditSelection by `(dx, dy)` pixels clipped cleanly to canvas dimensions.
+ * Keeps the original selection unchanged if shifting completely outside the canvas.
+ */
+export function translateSelection(
+  sel: EditSelection,
+  dx: number,
+  dy: number,
+): EditSelection {
+  if (dx === 0 && dy === 0) return sel;
+  const { width, height, bounds, mask } = sel;
+
+  if (!mask) {
+    const nx0 = Math.max(0, bounds.x + dx);
+    const ny0 = Math.max(0, bounds.y + dy);
+    const nx1 = Math.min(width, bounds.x + bounds.w + dx);
+    const ny1 = Math.min(height, bounds.y + bounds.h + dy);
+    if (nx1 <= nx0 || ny1 <= ny0) return sel;
+    return {
+      width,
+      height,
+      bounds: { x: nx0, y: ny0, w: nx1 - nx0, h: ny1 - ny0 },
+    };
+  }
+
+  const srcX0 = Math.max(bounds.x, -dx);
+  const srcX1 = Math.min(bounds.x + bounds.w, width - dx);
+  const srcY0 = Math.max(bounds.y, -dy);
+  const srcY1 = Math.min(bounds.y + bounds.h, height - dy);
+  if (srcX1 <= srcX0 || srcY1 <= srcY0) return sel;
+
+  const out = new Uint8Array(width * height);
+  const spanW = srcX1 - srcX0;
+  const dstX0 = srcX0 + dx;
+  const dstY0 = srcY0 + dy;
+  const dstY1 = srcY1 + dy;
+
+  for (let sy = srcY0; sy < srcY1; sy++) {
+    const ty = sy + dy;
+    const srcStart = sy * width + srcX0;
+    out.set(mask.subarray(srcStart, srcStart + spanW), ty * width + dstX0);
+  }
+
+  // Tight bounds check over only the copied span
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+  for (let ty = dstY0; ty < dstY1; ty++) {
+    const rowOff = ty * width;
+    for (let tx = dstX0; tx < dstX0 + spanW; tx++) {
+      if (out[rowOff + tx] > 0) {
+        if (tx < minX) minX = tx;
+        if (ty < minY) minY = ty;
+        if (tx > maxX) maxX = tx;
+        if (ty > maxY) maxY = ty;
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) return sel;
+  return {
+    width,
+    height,
+    bounds: { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 },
+    mask: out,
+  };
+}
+
 export function buildEllipseSelection(
   width: number,
   height: number,

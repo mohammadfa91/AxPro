@@ -96,11 +96,13 @@ import {
   cancelFloatingSelection,
   clearSelectionPixels,
   commitFloatingSelection,
+  compositeLayersToCanvas,
   createEditSessionFromSrc,
   createPastedFloatingSession,
   cropSessionToSelection,
   exportSessionPngDataUrl,
   extractSelectionCanvas,
+  nudgeSelectionOrFloating,
   syncFloatingFromToolSettings,
 } from "./editor/composite";
 import { nativeTransformImageDataUrl } from "./editor/nativeOps";
@@ -315,7 +317,7 @@ export default function App() {
   const [activeBatchJob, setActiveBatchJob] = useState<BatchJobStatus | null>(null);
   const [helpModalOpen, setHelpModalOpen] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.1.4");
+  const [appVersion, setAppVersion] = useState("0.1.5");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -331,7 +333,7 @@ export default function App() {
   const activePane = panes[activePaneIndex] ?? panes[0];
   const activeEntry = activePane.entry;
   const activePaneFiles = activePane.files;
-  const activeEffectiveEntry = useMemo(() => {
+  const resolveActiveEffectiveEntry = useCallback((): ImageEntry | null => {
     if (!activeEntry) return null;
     if (
       activePane.editSession &&
@@ -341,6 +343,10 @@ export default function App() {
     }
     return activeEntry;
   }, [activeEntry, activePane.editSession]);
+  const saveModalEntry = useMemo(
+    () => (saveModalOpen ? resolveActiveEffectiveEntry() : null),
+    [saveModalOpen, resolveActiveEffectiveEntry],
+  );
   const activePaneIndexRef = useRef(activePaneIndex);
   activePaneIndexRef.current = activePaneIndex;
   const panesRef = useRef(panes);
@@ -494,7 +500,11 @@ export default function App() {
     setPanes((prev) =>
       prev.map((pane, idx) => {
         if (idx !== activePaneIndex) return pane;
-        if (pane.editSession && pane.editSession.redoStack.length > 0) {
+        if (
+          pane.editSession &&
+          (pane.editSession.redoStack.length > 0 ||
+            Boolean(pane.editSession.floating?.redoTransforms?.length))
+        ) {
           return { ...pane, editSession: applyEditRedo(pane.editSession), overlays: [] };
         }
         if (pane.historyIndex >= pane.history.length - 1) return pane;
@@ -1170,9 +1180,16 @@ export default function App() {
               prev.map((p, i) => (i === targetIdx ? { ...p, editSession: next } : p)),
             );
           }
+        } else if (studioOpen && activePane.editSession) {
+          copyCanvas = compositeLayersToCanvas(
+            activePane.editSession.layers,
+            activePane.editSession.width,
+            activePane.editSession.height,
+          );
+          lastCopiedRegionRef.current = null;
         } else {
-          if (!activeEffectiveEntry) return;
-          const src = resolveImageSrc(activeEffectiveEntry, engine);
+          if (!activeEntry) return;
+          const src = resolveImageSrc(activeEntry, engine);
           if (!src) return;
           const img = new Image();
           img.crossOrigin = "anonymous";
@@ -1202,7 +1219,7 @@ export default function App() {
         console.error("Copy RGBA failed:", err);
       }
     },
-    [activeEffectiveEntry, activePane.editSession, activePaneIndex, engine, studioOpen],
+    [activeEntry, activePane.editSession, activePaneIndex, engine, studioOpen],
   );
 
   const handleLayoutChange = useCallback(
@@ -1244,17 +1261,18 @@ export default function App() {
 
   const handleTransform = useCallback(
     async (opts: { rotate_deg?: number; flip?: "h" | "v"; crop?: CropSelection }) => {
-      if (!activeEffectiveEntry) return;
+      const targetEntry = resolveActiveEffectiveEntry();
+      if (!targetEntry) return;
       setStudioBusy(true);
       try {
-        const canCanvas = activeEffectiveEntry.browser_native || activeEffectiveEntry.objectUrl;
+        const canCanvas = targetEntry.browser_native || targetEntry.objectUrl;
         if (canCanvas) {
-          const src = resolveImageSrc(activeEffectiveEntry, engine);
+          const src = resolveImageSrc(targetEntry, engine);
           if (!src) throw new Error("Image source not ready");
           const res = await nativeTransformImageDataUrl(src, undefined, opts);
           pushPaneEdit(activePaneIndex, res.result_data_url, "Transform");
         } else if (engine.ready) {
-          const src = await entryToImageB64IfNeeded(activeEffectiveEntry, engine);
+          const src = await entryToImageB64IfNeeded(targetEntry, engine);
           const res = await transformEngineImage(engine, {
             ...src,
             ...opts,
@@ -1267,7 +1285,7 @@ export default function App() {
         setStudioBusy(false);
       }
     },
-    [activeEffectiveEntry, activePaneIndex, engine, pushPaneEdit],
+    [activePaneIndex, engine, pushPaneEdit, resolveActiveEffectiveEntry],
   );
 
   const handleToggleCrop = useCallback(() => {
@@ -1607,6 +1625,26 @@ export default function App() {
 
       if (e.ctrlKey || e.altKey || e.metaKey) return;
 
+      if (
+        studioOpen &&
+        activePane.editSession &&
+        (activePane.editSession.floating || activePane.editSession.selection) &&
+        (e.key === "ArrowLeft" ||
+          e.key === "ArrowRight" ||
+          e.key === "ArrowUp" ||
+          e.key === "ArrowDown")
+      ) {
+        e.preventDefault();
+        const step = e.shiftKey ? 10 : 1;
+        const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+        const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+        handleUpdateEditSession(
+          activePaneIndex,
+          nudgeSelectionOrFloating(activePane.editSession, editToolSettings.tool, dx, dy),
+        );
+        return;
+      }
+
       switch (e.key) {
         case "ArrowLeft":
           e.preventDefault();
@@ -1905,7 +1943,10 @@ export default function App() {
       Boolean(sess && (sess.undoStack.length > 0 || Boolean(sess.floating))) ||
       activePane.historyIndex > 0;
     const canRedoActive =
-      Boolean(sess && sess.redoStack.length > 0) ||
+      Boolean(
+        sess &&
+          (sess.redoStack.length > 0 || Boolean(sess.floating?.redoTransforms?.length)),
+      ) ||
       (activePane.historyIndex >= 0 && activePane.historyIndex < activePane.history.length - 1);
 
     const items: ContextMenuEntry[] = [];
@@ -2347,7 +2388,8 @@ export default function App() {
         {studioOpen && (
           <StudioPanel
             paneLabel={PANE_LABELS[activePaneIndex]}
-            activeEntry={activeEffectiveEntry}
+            activeEntry={activeEntry}
+            resolveEffectiveEntry={resolveActiveEffectiveEntry}
             naturalSize={activePane.naturalSize}
             engine={engine}
             tools={tools}
@@ -2361,7 +2403,11 @@ export default function App() {
               ) || activePane.historyIndex > 0
             }
             canRedo={
-              Boolean(activePane.editSession && activePane.editSession.redoStack.length > 0) ||
+              Boolean(
+                activePane.editSession &&
+                  (activePane.editSession.redoStack.length > 0 ||
+                    Boolean(activePane.editSession.floating?.redoTransforms?.length)),
+              ) ||
               (activePane.historyIndex >= 0 &&
                 activePane.historyIndex < activePane.history.length - 1)
             }
@@ -2587,7 +2633,7 @@ export default function App() {
 
       <SaveAsModal
         open={saveModalOpen}
-        entry={activeEffectiveEntry}
+        entry={saveModalEntry}
         imageInfo={imageInfo}
         formats={exportFormats}
         engine={engine}

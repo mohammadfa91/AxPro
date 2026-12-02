@@ -69,6 +69,7 @@ import type { CropSelection } from "./ViewerPane";
 interface StudioPanelProps {
   paneLabel: string;
   activeEntry: ImageEntry | null;
+  resolveEffectiveEntry?: () => ImageEntry | null;
   naturalSize: { width: number; height: number } | null;
   engine: EngineStatus;
   tools: ToolSchema[];
@@ -115,6 +116,7 @@ interface StudioPanelProps {
 export function StudioPanel({
   paneLabel,
   activeEntry,
+  resolveEffectiveEntry,
   naturalSize,
   engine,
   tools,
@@ -257,7 +259,8 @@ export function StudioPanel({
   };
 
   const handleExecuteTool = async (preview: boolean) => {
-    if (!activeTool || !activeEntry) return;
+    const targetEntry = resolveEffectiveEntry?.() ?? activeEntry;
+    if (!activeTool || !targetEntry) return;
     setRunningTool(true);
     setError(null);
     const outFmt = String(currentParams.output_format ?? "png");
@@ -265,10 +268,10 @@ export function StudioPanel({
     try {
       let res: RunToolResponse;
       if (engine.ready) {
-        const src = await entryToImageB64IfNeeded(activeEntry, engine);
+        const src = await entryToImageB64IfNeeded(targetEntry, engine);
         res = await runEngineTool(engine, {
           tool_id: activeTool.id,
-          path: activeEntry.originPath ?? src.path,
+          path: targetEntry.originPath ?? src.path,
           image_b64: src.image_b64,
           params:
             activeTool.id === "separate_items"
@@ -279,7 +282,7 @@ export function StudioPanel({
           preview,
         });
       } else {
-        const imgSrc = resolveImageSrc(activeEntry, engine);
+        const imgSrc = resolveImageSrc(targetEntry, engine);
         if (!imgSrc) {
           throw new Error("This image format requires the optional Python engine to decode.");
         }
@@ -1112,13 +1115,14 @@ export function StudioPanel({
               </span>
               <button
                 onClick={async () => {
-                  if (!activeEntry || !engine.ready) return;
+                  const targetEntry = resolveEffectiveEntry?.() ?? activeEntry;
+                  if (!targetEntry || !engine.ready) return;
                   setAutoNamingAll(true);
                   setError(null);
                   try {
-                    const src = await entryToImageB64IfNeeded(activeEntry, engine);
+                    const src = await entryToImageB64IfNeeded(targetEntry, engine);
                     const res = await requestAIAutoName(engine, {
-                      path: activeEntry.originPath ?? src.path,
+                      path: targetEntry.originPath ?? src.path,
                       image_b64: src.image_b64,
                       model_id: captionModelId,
                       gemini_model: aiStatus?.gemini_model,

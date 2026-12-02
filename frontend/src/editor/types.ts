@@ -118,6 +118,18 @@ export interface EditSelection {
   mask?: Uint8Array;
 }
 
+export interface FloatingTransformSnapshot {
+  centerX: number;
+  centerY: number;
+  width: number;
+  height: number;
+  flipX?: boolean;
+  flipY?: boolean;
+  rotationRad: number;
+  pivotOffsetX: number;
+  pivotOffsetY: number;
+}
+
 export interface FloatingSelectionState {
   layerId: string;
   /** Original full layer snapshot before lift (for clean cancel / atomic Undo) */
@@ -137,6 +149,11 @@ export interface FloatingSelectionState {
   pivotOffsetX: number;
   pivotOffsetY: number;
   label: string;
+  /** Selection that existed before this floating overlay was mounted/lifted (restored on cancel) */
+  priorSelection?: EditSelection | null;
+  /** Per-gesture floating transform undo/redo history before committing to layer */
+  undoTransforms?: FloatingTransformSnapshot[];
+  redoTransforms?: FloatingTransformSnapshot[];
   /** Present when floating transform represents a live editable vector shape */
   shapeMeta?: ShapeToolMeta;
   /** Present when floating transform represents live editable text on the active layer */

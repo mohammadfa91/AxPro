@@ -59,6 +59,14 @@ export function EditStatusBar({
     });
   }, [paneIndex, subscribeTelemetry]);
 
+  useEffect(() => {
+    setTelemetry((prev) =>
+      prev && (prev.liveSelection !== null || prev.liveTransform !== null)
+        ? { ...prev, liveSelection: null, liveTransform: null }
+        : prev,
+    );
+  }, [session?.revision]);
+
   const selection = session?.selection ?? null;
   const floating = floatingProp ?? session?.floating ?? null;
   const activeSelection = telemetry?.liveSelection ?? selection?.bounds ?? null;

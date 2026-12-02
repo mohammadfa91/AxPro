@@ -131,7 +131,7 @@ export function DiagnosticsModal({
                 <div className="flex justify-between items-center gap-2">
                   <span className="text-neutral-400">AxPro App Version</span>
                   <div className="flex items-center gap-1.5">
-                    <span className="font-mono text-neutral-200">v{appVersion ?? "0.1.4"}</span>
+                    <span className="font-mono text-neutral-200">v{appVersion ?? "0.1.5"}</span>
                     <button
                       type="button"
                       onClick={() => void openExternalUrl(AXPRO_GITHUB_REPO_URL)}

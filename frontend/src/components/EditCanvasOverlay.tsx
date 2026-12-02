@@ -19,6 +19,7 @@ import {
   liftFloatingSelection,
   mountFloatingBitmap,
   renderFloatingToCanvas,
+  stepFloatingTransform,
   updateFloatingTextMeta,
 } from "../editor/composite";
 import {
@@ -1098,8 +1099,8 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     const next: FloatingSelectionState = { ...orig };
 
     if (drag.mode.kind === "translate") {
-      let dx = x - drag.startX;
-      let dy = y - drag.startY;
+      let dx = Math.round(x - drag.startX);
+      let dy = Math.round(y - drag.startY);
       if (shiftKey) {
         if (Math.abs(dx) >= Math.abs(dy)) dy = 0;
         else dx = 0;
@@ -1157,6 +1158,10 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
         const scale = Math.max(magW / Math.max(1, w0), magH / Math.max(1, h0));
         magW = w0 * scale;
         magH = h0 * scale;
+      }
+      if (Math.abs(orig.rotationRad) < 1e-6) {
+        magW = Math.max(1, Math.round(magW));
+        magH = Math.max(1, Math.round(magH));
       }
 
       const signedW = signX * magW;
@@ -1792,14 +1797,9 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
         redrawOverlay();
         return;
       }
-      // Persist updated floating transform WITHOUT baking/clipping so user can drag, pause, rotate,
-      // move off-canvas and back freely until committing via Enter / Ctrl+D / tool switch!
-      onUpdateSession({
-        ...session,
-        floating: drag.liveFloating,
-        dirty: true,
-        revision: session.revision + 1,
-      });
+      onUpdateSession(
+        stepFloatingTransform(session, drag.origFloating, drag.liveFloating),
+      );
       redrawOverlay();
     }
   };

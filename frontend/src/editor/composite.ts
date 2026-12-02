@@ -5,8 +5,10 @@ import type {
   EditHistoryOp,
   EditLayer,
   EditSession,
+  EditToolId,
   EditToolSettings,
   FloatingSelectionState,
+  FloatingTransformSnapshot,
   LayerMetaSnapshot,
   SelectionRect,
   ShapeToolMeta,
@@ -14,6 +16,7 @@ import type {
 } from "./types";
 import { buildShapeFloatingBitmap } from "./shapes";
 import { buildTextFloatingBitmap } from "./textLayer";
+import { translateSelection } from "./paint";
 
 const MAX_UNDO_OPS = 30;
 
@@ -265,6 +268,7 @@ export function mountFloatingBitmap(
   const dh = Math.max(1, bitmap.height);
   const beforeCanvas = cloneLayerCanvas(activeLayer.canvas);
   const baseCanvas = cloneLayerCanvas(activeLayer.canvas);
+  const priorSelection = session.selection ?? null;
 
   const floating: FloatingSelectionState = {
     layerId: activeLayer.id,
@@ -280,6 +284,9 @@ export function mountFloatingBitmap(
     pivotOffsetX: 0,
     pivotOffsetY: 0,
     label,
+    priorSelection,
+    undoTransforms: [],
+    redoTransforms: [],
     shapeMeta: extras?.shapeMeta,
     textMeta: extras?.textMeta,
   };
@@ -294,6 +301,92 @@ export function mountFloatingBitmap(
     },
     floating,
     dirty: true,
+    revision: session.revision + 1,
+  };
+}
+
+function captureFloatingSnapshot(f: FloatingSelectionState): FloatingTransformSnapshot {
+  return {
+    centerX: f.centerX,
+    centerY: f.centerY,
+    width: f.width,
+    height: f.height,
+    flipX: f.flipX,
+    flipY: f.flipY,
+    rotationRad: f.rotationRad,
+    pivotOffsetX: f.pivotOffsetX,
+    pivotOffsetY: f.pivotOffsetY,
+  };
+}
+
+/** Records a completed floating move/resize/rotate gesture so Ctrl+Z undoes step by step. */
+export function stepFloatingTransform(
+  session: EditSession,
+  origFloating: FloatingSelectionState,
+  nextFloating: FloatingSelectionState,
+): EditSession {
+  const changed =
+    Math.abs(origFloating.centerX - nextFloating.centerX) > 0.01 ||
+    Math.abs(origFloating.centerY - nextFloating.centerY) > 0.01 ||
+    Math.abs(origFloating.width - nextFloating.width) > 0.01 ||
+    Math.abs(origFloating.height - nextFloating.height) > 0.01 ||
+    Math.abs(origFloating.rotationRad - nextFloating.rotationRad) > 0.0005 ||
+    Boolean(origFloating.flipX) !== Boolean(nextFloating.flipX) ||
+    Boolean(origFloating.flipY) !== Boolean(nextFloating.flipY) ||
+    Math.abs(origFloating.pivotOffsetX - nextFloating.pivotOffsetX) > 0.01 ||
+    Math.abs(origFloating.pivotOffsetY - nextFloating.pivotOffsetY) > 0.01;
+
+  if (!changed) return session;
+
+  const undoTransforms = [
+    ...(origFloating.undoTransforms ?? []),
+    captureFloatingSnapshot(origFloating),
+  ];
+  return applyUpdatedFloating(session, {
+    ...nextFloating,
+    priorSelection: origFloating.priorSelection ?? null,
+    undoTransforms,
+    redoTransforms: [],
+  });
+}
+
+/**
+ * Nudges active floating transform (or lifts selection in Move tool / translates selection outline)
+ * by `(dx, dy)` pixels with full per-step undo support.
+ */
+export function nudgeSelectionOrFloating(
+  session: EditSession,
+  tool: EditToolId,
+  dx: number,
+  dy: number,
+): EditSession {
+  if (dx === 0 && dy === 0) return session;
+  if (session.floating) {
+    const f = session.floating;
+    return stepFloatingTransform(session, f, {
+      ...f,
+      centerX: f.centerX + dx,
+      centerY: f.centerY + dy,
+    });
+  }
+  if (!session.selection) return session;
+
+  if (tool === "move") {
+    const lifted = liftFloatingSelection(session);
+    const f = lifted.floating;
+    if (!f) return session;
+    return stepFloatingTransform(lifted, f, {
+      ...f,
+      centerX: f.centerX + dx,
+      centerY: f.centerY + dy,
+    });
+  }
+
+  const nextSel = translateSelection(session.selection, dx, dy);
+  if (nextSel === session.selection) return session;
+  return {
+    ...session,
+    selection: nextSel,
     revision: session.revision + 1,
   };
 }
@@ -442,17 +535,36 @@ export function renderFloatingToCanvas(
   ctx.clearRect(0, 0, targetCanvas.width, targetCanvas.height);
   ctx.drawImage(floating.baseCanvas, 0, 0);
   if (floating.width < 0.5 || floating.height < 0.5) return;
+
+  const isUnrotated = Math.abs(floating.rotationRad) < 1e-6;
   ctx.save();
-  ctx.translate(floating.centerX, floating.centerY);
-  ctx.rotate(floating.rotationRad);
-  ctx.scale(floating.flipX ? -1 : 1, floating.flipY ? -1 : 1);
-  ctx.drawImage(
-    floating.bitmap,
-    -floating.width / 2,
-    -floating.height / 2,
-    floating.width,
-    floating.height,
-  );
+  if (isUnrotated) {
+    const dw = Math.max(1, Math.round(floating.width));
+    const dh = Math.max(1, Math.round(floating.height));
+    const dx = Math.round(floating.centerX - dw / 2);
+    const dy = Math.round(floating.centerY - dh / 2);
+    const isOneToOne = dw === floating.bitmap.width && dh === floating.bitmap.height;
+    ctx.imageSmoothingEnabled = !isOneToOne;
+
+    if (!floating.flipX && !floating.flipY) {
+      ctx.drawImage(floating.bitmap, dx, dy, dw, dh);
+    } else {
+      ctx.translate(dx + dw / 2, dy + dh / 2);
+      ctx.scale(floating.flipX ? -1 : 1, floating.flipY ? -1 : 1);
+      ctx.drawImage(floating.bitmap, -dw / 2, -dh / 2, dw, dh);
+    }
+  } else {
+    ctx.translate(floating.centerX, floating.centerY);
+    ctx.rotate(floating.rotationRad);
+    ctx.scale(floating.flipX ? -1 : 1, floating.flipY ? -1 : 1);
+    ctx.drawImage(
+      floating.bitmap,
+      -floating.width / 2,
+      -floating.height / 2,
+      floating.width,
+      floating.height,
+    );
+  }
   ctx.restore();
 }
 
@@ -540,6 +652,9 @@ export function liftFloatingSelection(session: EditSession): EditSession {
     pivotOffsetX: 0,
     pivotOffsetY: 0,
     label: sel ? "Move Selection" : "Move Layer",
+    priorSelection: sel ?? null,
+    undoTransforms: [],
+    redoTransforms: [],
   };
   return { ...session, floating };
 }
@@ -601,6 +716,7 @@ export function cancelFloatingSelection(session: EditSession): EditSession {
   return {
     ...session,
     floating: null,
+    selection: floating.priorSelection ?? null,
     dirty: Boolean(session.diskOverwritten) || session.undoStack.length > 0,
     revision: session.revision + 1,
   };
@@ -982,6 +1098,18 @@ export function resizeCanvasSession(
 
 export function applyEditUndo(session: EditSession): EditSession {
   if (session.floating) {
+    const f = session.floating;
+    const undoStack = f.undoTransforms ?? [];
+    if (undoStack.length > 0) {
+      const prevSnap = undoStack[undoStack.length - 1];
+      const nextRedo = [...(f.redoTransforms ?? []), captureFloatingSnapshot(f)];
+      return applyUpdatedFloating(session, {
+        ...f,
+        ...prevSnap,
+        undoTransforms: undoStack.slice(0, -1),
+        redoTransforms: nextRedo,
+      });
+    }
     return cancelFloatingSelection(session);
   }
   if (session.undoStack.length === 0) return session;
@@ -1022,6 +1150,20 @@ export function applyEditUndo(session: EditSession): EditSession {
 }
 
 export function applyEditRedo(session: EditSession): EditSession {
+  if (session.floating) {
+    const f = session.floating;
+    const redoStack = f.redoTransforms ?? [];
+    if (redoStack.length > 0) {
+      const nextSnap = redoStack[redoStack.length - 1];
+      const nextUndo = [...(f.undoTransforms ?? []), captureFloatingSnapshot(f)];
+      return applyUpdatedFloating(session, {
+        ...f,
+        ...nextSnap,
+        undoTransforms: nextUndo,
+        redoTransforms: redoStack.slice(0, -1),
+      });
+    }
+  }
   if (session.redoStack.length === 0) return session;
   const op = session.redoStack[session.redoStack.length - 1];
   const nextRedo = session.redoStack.slice(0, -1);
