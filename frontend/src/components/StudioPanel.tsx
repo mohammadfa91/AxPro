@@ -61,20 +61,8 @@ import {
   unloadAIModels,
 } from "../api/axpro";
 import type { AIDownloadInfo, EngineInstallProgress } from "../api/axpro";
-import {
-  addBlankLayer,
-  commitFloatingSelection,
-  deleteLayer,
-  duplicateLayer,
-  flattenAllLayers,
-  mergeLayerDown,
-  moveLayerOrder,
-  updateLayerProps,
-} from "../editor/composite";
 import { NATIVE_BUILTIN_TOOLS, runNativeStudioTool } from "../editor/nativeOps";
-import type { EditSession } from "../editor/types";
 import { GeminiKeyBox } from "./GeminiKeyBox";
-import { LayersPanel } from "./LayersPanel";
 import { ToolTipModal } from "./ToolTipModal";
 import type { CropSelection } from "./ViewerPane";
 
@@ -103,8 +91,6 @@ interface StudioPanelProps {
   aiDownloadProgress: Record<string, number>;
   captionModelId?: string;
   onChangeCaptionModel?: (modelId: string) => void;
-  editSession?: EditSession | null;
-  onUpdateEditSession?: (next: EditSession) => void;
   busy: boolean;
   onUndo: () => void;
   onRedo: () => void;
@@ -151,8 +137,6 @@ export function StudioPanel({
   aiDownloadProgress,
   captionModelId = "florence-2-base",
   onChangeCaptionModel,
-  editSession = null,
-  onUpdateEditSession,
   busy,
   onUndo,
   onRedo,
@@ -173,7 +157,6 @@ export function StudioPanel({
   onOpenExtractedPaths,
   onToolsReloaded,
 }: StudioPanelProps) {
-  const [panelTab, setPanelTab] = useState<"tools" | "layers">("tools");
   const [selectedToolId, setSelectedToolId] = useState<string>("separate_items");
   const [paramValues, setParamValues] = useState<Record<string, Record<string, unknown>>>({});
   const [runningTool, setRunningTool] = useState(false);
@@ -776,66 +759,8 @@ export function StudioPanel({
         </div>
       </div>
 
-      {/* Edit Mode Tabs: Tools | Layers */}
-      <div className="px-3 pt-2 border-b border-neutral-800 flex gap-1 bg-neutral-950/40 shrink-0">
-        <button
-          type="button"
-          onClick={() => setPanelTab("tools")}
-          className={`flex-1 py-1.5 text-[11px] font-semibold rounded-t-md border-b-2 transition-colors cursor-pointer ${
-            panelTab === "tools"
-              ? "border-sky-400 text-sky-300 bg-neutral-900/80"
-              : "border-transparent text-neutral-400 hover:text-neutral-200"
-          }`}
-        >
-          Tools &amp; AI
-        </button>
-        <button
-          type="button"
-          onClick={() => setPanelTab("layers")}
-          className={`flex-1 py-1.5 text-[11px] font-semibold rounded-t-md border-b-2 transition-colors cursor-pointer ${
-            panelTab === "layers"
-              ? "border-sky-400 text-sky-300 bg-neutral-900/80"
-              : "border-transparent text-neutral-400 hover:text-neutral-200"
-          }`}
-        >
-          Layers {editSession ? `(${editSession.layers.length})` : ""}
-        </button>
-      </div>
-
-      {panelTab === "layers" ? (
-        <div className="flex-1 min-h-0 overflow-y-auto">
-          {(() => {
-            const runLayerOp = (op: (s: EditSession) => EditSession) => {
-              if (!editSession || !onUpdateEditSession) return;
-              const settled = editSession.floating
-                ? commitFloatingSelection(editSession, false)
-                : editSession;
-              onUpdateEditSession(op(settled));
-            };
-            return (
-              <LayersPanel
-                session={editSession}
-                busy={busy || runningTool}
-                onSelectLayer={(layerId) =>
-                  runLayerOp((s) => ({ ...s, activeLayerId: layerId }))
-                }
-                onAddLayer={() => runLayerOp((s) => addBlankLayer(s))}
-                onDuplicateLayer={(layerId) => runLayerOp((s) => duplicateLayer(s, layerId))}
-                onDeleteLayer={(layerId) => runLayerOp((s) => deleteLayer(s, layerId))}
-                onMoveLayer={(layerId, delta) => runLayerOp((s) => moveLayerOrder(s, layerId, delta))}
-                onMergeDown={(layerId) => runLayerOp((s) => mergeLayerDown(s, layerId))}
-                onFlatten={() => runLayerOp((s) => flattenAllLayers(s))}
-                onUpdateLayer={(layerId, patch, recordHistory) => {
-                  if (!editSession || !onUpdateEditSession) return;
-                  onUpdateEditSession(updateLayerProps(editSession, layerId, patch, recordHistory));
-                }}
-              />
-            );
-          })()}
-        </div>
-      ) : (
-      /* Tools & Hot-Reloading Plugins */
-      <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3">
+      {/* Tools & Hot-Reloading Plugins */}
+      <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 border-t border-neutral-800">
         <div className="flex items-center justify-between">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
             Tools & Plugins ({effectiveTools.length})
@@ -1326,7 +1251,6 @@ export function StudioPanel({
           </div>
         )}
       </div>
-      )}
 
       <ToolTipModal tool={tipTool} onClose={() => setTipTool(null)} />
     </aside>

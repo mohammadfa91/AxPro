@@ -2058,12 +2058,6 @@ export default function App() {
             aiDownloadProgress={aiDownloadProgress}
             captionModelId={captionModelId}
             onChangeCaptionModel={setCaptionModelId}
-            editSession={activePane.editSession}
-            onUpdateEditSession={(nextSess) => {
-              setPanes((prev) =>
-                prev.map((p, i) => (i === activePaneIndex ? { ...p, editSession: nextSess } : p)),
-              );
-            }}
             busy={studioBusy}
             onUndo={handleUndo}
             onRedo={handleRedo}

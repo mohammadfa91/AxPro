@@ -11,6 +11,7 @@ import type {
   TextAlignMode,
 } from "../editor/types";
 import { AdjustmentsPanel } from "./AdjustmentsPanel";
+import { LayersPanel } from "./LayersPanel";
 
 interface EditToolOptionsBarProps {
   settings: EditToolSettings;
@@ -452,7 +453,10 @@ export function EditToolOptionsBar({
         )}
       </div>
 
-      <AdjustmentsPanel session={session} busy={busy} onUpdateSession={onUpdateSession} />
+      <div className="flex items-center gap-1.5 shrink-0 pl-2 border-l border-neutral-800">
+        <AdjustmentsPanel session={session} busy={busy} onUpdateSession={onUpdateSession} />
+        <LayersPanel session={session} busy={busy} onUpdateSession={onUpdateSession} />
+      </div>
     </div>
   );
 }

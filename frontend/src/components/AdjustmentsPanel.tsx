@@ -304,7 +304,7 @@ export function AdjustmentsPanel({ session, busy, onUpdateSession }: Adjustments
     }`;
 
   return (
-    <div className="flex items-center gap-1.5 shrink-0 pl-2 border-l border-neutral-800">
+    <>
       <button
         ref={colorBtnRef}
         type="button"
@@ -668,6 +668,6 @@ export function AdjustmentsPanel({ session, busy, onUpdateSession }: Adjustments
           )}
         </div>
       )}
-    </div>
+    </>
   );
 }
