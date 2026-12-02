@@ -1922,56 +1922,12 @@ export default function App() {
       {studioOpen && (
         <EditToolOptionsBar
           settings={editToolSettings}
-          selection={activePane.editSession?.selection ?? null}
+          session={activePane.editSession}
+          busy={studioBusy}
           floating={activePane.editSession?.floating ?? null}
           spacePanning={spacePanning}
           onChange={handleEditToolChange}
-          onClearSelection={() => {
-            if (!activePane.editSession) return;
-            handleUpdateEditSession(
-              activePaneIndex,
-              commitFloatingSelection(activePane.editSession, true),
-            );
-          }}
-          onDeleteSelectionPixels={() => {
-            if (!activePane.editSession) return;
-            handleUpdateEditSession(
-              activePaneIndex,
-              clearSelectionPixels(activePane.editSession),
-            );
-          }}
-          onCropToSelection={() => {
-            if (!activePane.editSession) return;
-            handleUpdateEditSession(
-              activePaneIndex,
-              cropSessionToSelection(commitFloatingSelection(activePane.editSession, false)),
-            );
-          }}
-          onInvertSelection={() => {
-            if (!activePane.editSession) return;
-            const settled = activePane.editSession.floating
-              ? commitFloatingSelection(activePane.editSession, false)
-              : activePane.editSession;
-            handleUpdateEditSession(activePaneIndex, {
-              ...settled,
-              selection: invertSelection(settled.width, settled.height, settled.selection),
-              revision: settled.revision + 1,
-            });
-          }}
-          onCommitFloating={() => {
-            if (!activePane.editSession) return;
-            handleUpdateEditSession(
-              activePaneIndex,
-              commitFloatingSelection(activePane.editSession, true),
-            );
-          }}
-          onCancelFloating={() => {
-            if (!activePane.editSession) return;
-            handleUpdateEditSession(
-              activePaneIndex,
-              cancelFloatingSelection(activePane.editSession),
-            );
-          }}
+          onUpdateSession={(next) => handleUpdateEditSession(activePaneIndex, next)}
         />
       )}
 
@@ -2195,9 +2151,56 @@ export default function App() {
           paneLabel={PANE_LABELS[activePaneIndex]}
           paneIndex={activePaneIndex}
           session={activePane.editSession}
+          floating={activePane.editSession?.floating ?? null}
           zoom={activePane.transform.zoom}
           toolSettings={editToolSettings}
           subscribeTelemetry={subscribeEditTelemetry}
+          onClearSelection={() => {
+            if (!activePane.editSession) return;
+            handleUpdateEditSession(
+              activePaneIndex,
+              commitFloatingSelection(activePane.editSession, true),
+            );
+          }}
+          onDeleteSelectionPixels={() => {
+            if (!activePane.editSession) return;
+            handleUpdateEditSession(
+              activePaneIndex,
+              clearSelectionPixels(activePane.editSession),
+            );
+          }}
+          onCropToSelection={() => {
+            if (!activePane.editSession) return;
+            handleUpdateEditSession(
+              activePaneIndex,
+              cropSessionToSelection(commitFloatingSelection(activePane.editSession, false)),
+            );
+          }}
+          onInvertSelection={() => {
+            if (!activePane.editSession) return;
+            const settled = activePane.editSession.floating
+              ? commitFloatingSelection(activePane.editSession, false)
+              : activePane.editSession;
+            handleUpdateEditSession(activePaneIndex, {
+              ...settled,
+              selection: invertSelection(settled.width, settled.height, settled.selection),
+              revision: settled.revision + 1,
+            });
+          }}
+          onCommitFloating={() => {
+            if (!activePane.editSession) return;
+            handleUpdateEditSession(
+              activePaneIndex,
+              commitFloatingSelection(activePane.editSession, true),
+            );
+          }}
+          onCancelFloating={() => {
+            if (!activePane.editSession) return;
+            handleUpdateEditSession(
+              activePaneIndex,
+              cancelFloatingSelection(activePane.editSession),
+            );
+          }}
         />
       )}
 

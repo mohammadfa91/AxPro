@@ -1,41 +1,25 @@
-import {
-  AlignCenter,
-  AlignLeft,
-  AlignRight,
-  Bold,
-  Check,
-  ChevronDown,
-  Contrast,
-  Crop,
-  Italic,
-  RotateCcw,
-  Trash2,
-  X,
-} from "lucide-react";
+import { AlignCenter, AlignLeft, AlignRight, Bold, ChevronDown, Italic } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { drawStyledShape, SHAPE_TEMPLATES } from "../editor/shapes";
 import { TEXT_FONT_FAMILIES } from "../editor/textLayer";
 import type {
-  EditSelection,
+  EditSession,
   EditToolSettings,
   FloatingSelectionState,
   ShapeDrawMode,
   ShapeTemplateId,
   TextAlignMode,
 } from "../editor/types";
+import { AdjustmentsPanel } from "./AdjustmentsPanel";
 
 interface EditToolOptionsBarProps {
   settings: EditToolSettings;
-  selection: EditSelection | null;
+  session: EditSession | null;
+  busy?: boolean;
   floating?: FloatingSelectionState | null;
   spacePanning: boolean;
   onChange: (next: EditToolSettings) => void;
-  onClearSelection: () => void;
-  onDeleteSelectionPixels: () => void;
-  onCropToSelection: () => void;
-  onInvertSelection?: () => void;
-  onCommitFloating?: () => void;
-  onCancelFloating?: () => void;
+  onUpdateSession?: (next: EditSession) => void;
 }
 
 const TOOL_NAMES: Record<EditToolSettings["tool"], string> = {
@@ -102,16 +86,12 @@ function ShapeMiniPreview({
 
 export function EditToolOptionsBar({
   settings,
-  selection,
+  session,
+  busy = false,
   floating = null,
   spacePanning,
   onChange,
-  onClearSelection,
-  onDeleteSelectionPixels,
-  onCropToSelection,
-  onInvertSelection,
-  onCommitFloating,
-  onCancelFloating,
+  onUpdateSession,
 }: EditToolOptionsBarProps) {
   const t = settings.tool;
   const showShapeControls = t === "shape" || (t === "move" && Boolean(floating?.shapeMeta));
@@ -472,89 +452,7 @@ export function EditToolOptionsBar({
         )}
       </div>
 
-      {/* Active Floating Move / Paste Transform or Selection Actions */}
-      {(floating || selection) && (
-        <div className="flex items-center gap-1.5 shrink-0">
-          {floating ? (
-            <>
-              <span className="font-mono text-[10px] text-sky-300 bg-sky-500/15 border border-sky-400/35 px-1.5 py-0.5 rounded">
-                {Math.round(floating.width)}×{Math.round(floating.height)} ·{" "}
-                {Math.round((floating.rotationRad * 180) / Math.PI)}°
-              </span>
-              {onCommitFloating && (
-                <button
-                  type="button"
-                  onClick={onCommitFloating}
-                  title="Commit move & finish (Enter)"
-                  className="flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500 hover:bg-sky-400 text-neutral-950 font-semibold cursor-pointer"
-                >
-                  <Check className="w-3 h-3" />
-                  <span>Done</span>
-                </button>
-              )}
-              {onCancelFloating && (
-                <button
-                  type="button"
-                  onClick={onCancelFloating}
-                  title="Cancel floating move"
-                  className="flex items-center gap-1 px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300 cursor-pointer"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                  <span>Revert</span>
-                </button>
-              )}
-            </>
-          ) : (
-            selection && (
-              <span className="font-mono text-[10px] text-amber-300 bg-amber-500/10 border border-amber-500/30 px-1.5 py-0.5 rounded">
-                Sel {selection.bounds.w}×{selection.bounds.h}
-              </span>
-            )
-          )}
-          {selection && !floating && (
-            <>
-              <button
-                type="button"
-                onClick={onCropToSelection}
-                title="Crop all layers to selection (Ctrl+Shift+X)"
-                className="flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 cursor-pointer"
-              >
-                <Crop className="w-3 h-3" />
-                <span>Crop</span>
-              </button>
-              {onInvertSelection && (
-                <button
-                  type="button"
-                  onClick={onInvertSelection}
-                  title="Invert selection (Ctrl+I)"
-                  className="flex items-center gap-1 px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-200 cursor-pointer"
-                >
-                  <Contrast className="w-3 h-3" />
-                  <span>Invert</span>
-                </button>
-              )}
-            </>
-          )}
-          <button
-            type="button"
-            onClick={onDeleteSelectionPixels}
-            title="Erase selected pixels (Delete)"
-            className="flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/30 border border-rose-400/40 text-rose-200 cursor-pointer"
-          >
-            <Trash2 className="w-3 h-3" />
-            <span>Clear</span>
-          </button>
-          <button
-            type="button"
-            onClick={onClearSelection}
-            title="Finish & Deselect (Ctrl+D / Esc)"
-            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300 cursor-pointer"
-          >
-            <X className="w-3 h-3" />
-            <span>Deselect</span>
-          </button>
-        </div>
-      )}
+      <AdjustmentsPanel session={session} busy={busy} onUpdateSession={onUpdateSession} />
     </div>
   );
 }

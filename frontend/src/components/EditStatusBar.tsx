@@ -1,23 +1,53 @@
 import { useEffect, useState } from "react";
-import { Image as ImageIcon, Maximize, MousePointer2, Pipette } from "lucide-react";
-import type { EditLiveTelemetry, EditSession, EditToolSettings } from "../editor/types";
+import {
+  Check,
+  Contrast,
+  Crop,
+  Image as ImageIcon,
+  Maximize,
+  MousePointer2,
+  Pipette,
+  RotateCcw,
+  Trash2,
+  X,
+} from "lucide-react";
+import type {
+  EditLiveTelemetry,
+  EditSession,
+  EditToolSettings,
+  FloatingSelectionState,
+} from "../editor/types";
 
 interface EditStatusBarProps {
   paneLabel: string;
   paneIndex: number;
   session: EditSession | null;
+  floating?: FloatingSelectionState | null;
   zoom: number;
   toolSettings: EditToolSettings;
   subscribeTelemetry: (fn: (t: EditLiveTelemetry | null) => void) => () => void;
+  onClearSelection?: () => void;
+  onDeleteSelectionPixels?: () => void;
+  onCropToSelection?: () => void;
+  onInvertSelection?: () => void;
+  onCommitFloating?: () => void;
+  onCancelFloating?: () => void;
 }
 
 export function EditStatusBar({
   paneLabel,
   paneIndex,
   session,
+  floating: floatingProp,
   zoom,
   toolSettings,
   subscribeTelemetry,
+  onClearSelection,
+  onDeleteSelectionPixels,
+  onCropToSelection,
+  onInvertSelection,
+  onCommitFloating,
+  onCancelFloating,
 }: EditStatusBarProps) {
   const [telemetry, setTelemetry] = useState<EditLiveTelemetry | null>(null);
 
@@ -29,24 +59,26 @@ export function EditStatusBar({
     });
   }, [paneIndex, subscribeTelemetry]);
 
-  const activeSelection = telemetry?.liveSelection ?? session?.selection?.bounds ?? null;
+  const selection = session?.selection ?? null;
+  const floating = floatingProp ?? session?.floating ?? null;
+  const activeSelection = telemetry?.liveSelection ?? selection?.bounds ?? null;
   const activeTransform =
     telemetry?.liveTransform ??
-    (session?.floating
+    (floating
       ? {
-          x: Math.round(session.floating.centerX - session.floating.width / 2),
-          y: Math.round(session.floating.centerY - session.floating.height / 2),
-          w: Math.round(session.floating.width),
-          h: Math.round(session.floating.height),
-          angleDeg: Math.round((session.floating.rotationRad * 180) / Math.PI),
+          x: Math.round(floating.centerX - floating.width / 2),
+          y: Math.round(floating.centerY - floating.height / 2),
+          w: Math.round(floating.width),
+          h: Math.round(floating.height),
+          angleDeg: Math.round((floating.rotationRad * 180) / Math.PI),
         }
       : null);
 
   const hoverColor = telemetry?.hoverColor ?? null;
 
   return (
-    <div className="h-6 shrink-0 border-t border-neutral-800 bg-neutral-950/95 px-3 flex items-center justify-between gap-4 text-[11px] text-neutral-300 select-none overflow-x-auto">
-      <div className="flex items-center gap-4 shrink-0">
+    <div className="h-8 shrink-0 border-t border-neutral-800 bg-neutral-950/95 px-3 flex items-center justify-between gap-4 text-[11px] text-neutral-300 select-none overflow-x-auto">
+      <div className="flex items-center gap-3 shrink-0">
         {/* Active Pane & Photo Dimensions */}
         <div className="flex items-center gap-1.5">
           <ImageIcon className="w-3 h-3 text-sky-400" />
@@ -72,6 +104,86 @@ export function EditStatusBar({
                 {activeSelection.y})
               </span>
             ) : null}
+          </div>
+        )}
+
+        {/* Active Floating Move / Paste Transform or Selection Actions */}
+        {(floating || selection) && (
+          <div className="flex items-center gap-1.5 pl-3 border-l border-neutral-800">
+            {floating && (
+              <>
+                {onCommitFloating && (
+                  <button
+                    type="button"
+                    onClick={onCommitFloating}
+                    title="Commit move & finish (Enter)"
+                    className="flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500 hover:bg-sky-400 text-neutral-950 font-semibold cursor-pointer"
+                  >
+                    <Check className="w-3 h-3" />
+                    <span>Done</span>
+                  </button>
+                )}
+                {onCancelFloating && (
+                  <button
+                    type="button"
+                    onClick={onCancelFloating}
+                    title="Cancel floating move"
+                    className="flex items-center gap-1 px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Revert</span>
+                  </button>
+                )}
+              </>
+            )}
+            {selection && !floating && (
+              <>
+                {onCropToSelection && (
+                  <button
+                    type="button"
+                    onClick={onCropToSelection}
+                    title="Crop all layers to selection (Ctrl+Shift+X)"
+                    className="flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 cursor-pointer"
+                  >
+                    <Crop className="w-3 h-3" />
+                    <span>Crop</span>
+                  </button>
+                )}
+                {onInvertSelection && (
+                  <button
+                    type="button"
+                    onClick={onInvertSelection}
+                    title="Invert selection (Ctrl+I)"
+                    className="flex items-center gap-1 px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-200 cursor-pointer"
+                  >
+                    <Contrast className="w-3 h-3" />
+                    <span>Invert</span>
+                  </button>
+                )}
+              </>
+            )}
+            {onDeleteSelectionPixels && (
+              <button
+                type="button"
+                onClick={onDeleteSelectionPixels}
+                title="Erase selected pixels (Delete)"
+                className="flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/30 border border-rose-400/40 text-rose-200 cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>Clear</span>
+              </button>
+            )}
+            {onClearSelection && (
+              <button
+                type="button"
+                onClick={onClearSelection}
+                title="Finish & Deselect (Ctrl+D / Esc)"
+                className="flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+                <span>Deselect</span>
+              </button>
+            )}
           </div>
         )}
       </div>

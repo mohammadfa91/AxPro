@@ -73,7 +73,6 @@ import {
 } from "../editor/composite";
 import { NATIVE_BUILTIN_TOOLS, runNativeStudioTool } from "../editor/nativeOps";
 import type { EditSession } from "../editor/types";
-import { AdjustmentsPanel } from "./AdjustmentsPanel";
 import { GeminiKeyBox } from "./GeminiKeyBox";
 import { LayersPanel } from "./LayersPanel";
 import { ToolTipModal } from "./ToolTipModal";
@@ -174,7 +173,7 @@ export function StudioPanel({
   onOpenExtractedPaths,
   onToolsReloaded,
 }: StudioPanelProps) {
-  const [panelTab, setPanelTab] = useState<"tools" | "layers" | "adjust">("tools");
+  const [panelTab, setPanelTab] = useState<"tools" | "layers">("tools");
   const [selectedToolId, setSelectedToolId] = useState<string>("separate_items");
   const [paramValues, setParamValues] = useState<Record<string, Record<string, unknown>>>({});
   const [runningTool, setRunningTool] = useState(false);
@@ -777,7 +776,7 @@ export function StudioPanel({
         </div>
       </div>
 
-      {/* Edit Mode Tabs: Tools | Layers | Adjust */}
+      {/* Edit Mode Tabs: Tools | Layers */}
       <div className="px-3 pt-2 border-b border-neutral-800 flex gap-1 bg-neutral-950/40 shrink-0">
         <button
           type="button"
@@ -801,28 +800,9 @@ export function StudioPanel({
         >
           Layers {editSession ? `(${editSession.layers.length})` : ""}
         </button>
-        <button
-          type="button"
-          onClick={() => setPanelTab("adjust")}
-          className={`flex-1 py-1.5 text-[11px] font-semibold rounded-t-md border-b-2 transition-colors cursor-pointer ${
-            panelTab === "adjust"
-              ? "border-sky-400 text-sky-300 bg-neutral-900/80"
-              : "border-transparent text-neutral-400 hover:text-neutral-200"
-          }`}
-        >
-          Adjust
-        </button>
       </div>
 
-      {panelTab === "adjust" ? (
-        <div className="flex-1 min-h-0 overflow-y-auto">
-          <AdjustmentsPanel
-            session={editSession}
-            busy={busy || runningTool}
-            onUpdateSession={(next) => onUpdateEditSession?.(next)}
-          />
-        </div>
-      ) : panelTab === "layers" ? (
+      {panelTab === "layers" ? (
         <div className="flex-1 min-h-0 overflow-y-auto">
           {(() => {
             const runLayerOp = (op: (s: EditSession) => EditSession) => {
