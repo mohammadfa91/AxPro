@@ -131,6 +131,10 @@ export function ViewerPane({
   const editOverlayCanvasRef = useRef<HTMLCanvasElement>(null);
 
   const [natural, setNatural] = useState<{ width: number; height: number } | null>(null);
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
   const [decodeError, setDecodeError] = useState<string | null>(null);
   const [isPanning, setIsPanning] = useState(false);
   const [curtainRatio, setCurtainRatio] = useState(0.5);
@@ -203,6 +207,10 @@ export function ViewerPane({
   }, [entry?.path, entry?.objectUrl]);
 
   useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (el && (el.clientWidth !== viewportSize.width || el.clientHeight !== viewportSize.height)) {
+      setViewportSize({ width: el.clientWidth, height: el.clientHeight });
+    }
     if (!transform.fitMode || !displaySize) return;
     const fit = computeFitZoom(displaySize.width, displaySize.height);
     if (
@@ -212,12 +220,14 @@ export function ViewerPane({
     ) {
       onTransformChangeRef.current({ zoom: fit, panX: 0, panY: 0, fitMode: true });
     }
-  }, [transform.fitMode, transform.zoom, transform.panX, transform.panY, displaySize?.width, displaySize?.height, computeFitZoom]);
+  }, [transform.fitMode, transform.zoom, transform.panX, transform.panY, displaySize?.width, displaySize?.height, computeFitZoom, viewportSize.width, viewportSize.height]);
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+    setViewportSize({ width: el.clientWidth, height: el.clientHeight });
     const ro = new ResizeObserver(() => {
+      setViewportSize({ width: el.clientWidth, height: el.clientHeight });
       const cur = transformRef.current;
       if (cur.fitMode && displaySize) {
         const fit = computeFitZoom(displaySize.width, displaySize.height);
@@ -624,10 +634,24 @@ export function ViewerPane({
               onCanUndoStrokeChange={onCanUndoMaskStroke}
             />
           )}
+        </div>
+      )}
 
-          {/* Separate-Items / Tool Region Overlays (clickable in preview mode) */}
-          {natural &&
-            overlays.map((box, idx) => (
+      {/* Unscaled Screen-Space Item Separator & Crop Overlays (always razor-sharp at any zoom) */}
+      {entry && src && !decodeError && natural && displaySize && viewportSize.width > 0 && (overlays.length > 0 || (cropActive && cropRect)) && (
+        <div className="absolute inset-0 overflow-hidden pointer-events-none z-[15]">
+          {overlays.map((box, idx) => {
+            const left =
+              viewportSize.width / 2 +
+              transform.panX +
+              (box.x0 - displaySize.width / 2) * transform.zoom;
+            const top =
+              viewportSize.height / 2 +
+              transform.panY +
+              (box.y0 - displaySize.height / 2) * transform.zoom;
+            const width = Math.max(2, (box.x1 - box.x0) * transform.zoom);
+            const height = Math.max(2, (box.y1 - box.y0) * transform.zoom);
+            return (
               <div
                 key={box.id}
                 onPointerDown={(e) => {
@@ -640,12 +664,12 @@ export function ViewerPane({
                 }}
                 title={onOverlayClick ? `Click to inspect & rename ${box.label}` : box.label}
                 style={{
-                  left: box.x0,
-                  top: box.y0,
-                  width: box.x1 - box.x0,
-                  height: box.y1 - box.y0,
+                  left,
+                  top,
+                  width,
+                  height,
                   borderColor: box.color || "#38bdf8",
-                  borderWidth: `${Math.max(1, 2 / transform.zoom)}px`,
+                  borderWidth: "1.5px",
                 }}
                 className={`absolute border bg-sky-400/10 ${
                   onOverlayClick
@@ -653,20 +677,14 @@ export function ViewerPane({
                     : "pointer-events-none"
                 }`}
               >
-                <span
-                  style={{
-                    transform: `scale(${1 / transform.zoom})`,
-                    transformOrigin: "top left",
-                  }}
-                  className="inline-block px-1.5 py-0.5 bg-sky-500 text-neutral-950 text-[10px] font-bold leading-none rounded-br"
-                >
+                <span className="inline-block px-1.5 py-0.5 bg-sky-500 text-neutral-950 text-[10px] font-bold leading-none rounded-br whitespace-nowrap shadow-xs">
                   {box.label}
                 </span>
               </div>
-            ))}
+            );
+          })}
 
-          {/* Interactive Crop Selection Box */}
-          {natural && cropActive && cropRect && (
+          {cropActive && cropRect && (
             <div
               onPointerDown={(e) => {
                 e.stopPropagation();
@@ -680,13 +698,18 @@ export function ViewerPane({
                 };
               }}
               style={{
-                left: cropRect.x,
-                top: cropRect.y,
-                width: cropRect.w,
-                height: cropRect.h,
-                borderWidth: `${Math.max(1, 2 / transform.zoom)}px`,
+                left:
+                  viewportSize.width / 2 +
+                  transform.panX +
+                  (cropRect.x - displaySize.width / 2) * transform.zoom,
+                top:
+                  viewportSize.height / 2 +
+                  transform.panY +
+                  (cropRect.y - displaySize.height / 2) * transform.zoom,
+                width: Math.max(4, cropRect.w * transform.zoom),
+                height: Math.max(4, cropRect.h * transform.zoom),
               }}
-              className="absolute border-2 border-amber-400 bg-amber-400/10 cursor-move shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]"
+              className="pointer-events-auto absolute border-2 border-amber-400 bg-amber-400/10 cursor-move shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]"
             >
               <div
                 onPointerDown={(e) => {
@@ -699,11 +722,7 @@ export function ViewerPane({
                     mode: "se",
                   };
                 }}
-                style={{
-                  width: `${Math.max(10, 14 / transform.zoom)}px`,
-                  height: `${Math.max(10, 14 / transform.zoom)}px`,
-                }}
-                className="absolute right-0 bottom-0 translate-x-1/2 translate-y-1/2 bg-amber-400 border border-neutral-950 rounded-sm cursor-nwse-resize"
+                className="absolute right-0 bottom-0 translate-x-1/2 translate-y-1/2 w-3.5 h-3.5 bg-amber-400 border border-neutral-950 rounded-sm cursor-nwse-resize"
               />
             </div>
           )}

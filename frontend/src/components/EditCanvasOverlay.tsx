@@ -36,7 +36,8 @@ import {
   buildMagicWandSelection,
   clampRect,
   combineSelections,
-  drawSelectionOverlay,
+  drawSelectionTintOnly,
+  extractMaskBoundarySegments,
   floodFillLayerCanvas,
   isPointSelected,
   rgbaToHex,
@@ -298,31 +299,43 @@ function cursorForResizeHandle(sx: -1 | 0 | 1, sy: -1 | 0 | 1, rotRad: number): 
   return "nesw-resize";
 }
 
+interface ScreenMapper {
+  offsetX: number;
+  offsetY: number;
+  scaleX: number;
+  scaleY: number;
+  toX: (ix: number) => number;
+  toY: (iy: number) => number;
+}
+
 function drawTransformBoxOverlay(
   ctx: CanvasRenderingContext2D,
   box: TransformBox,
-  zoom: number,
+  mapper: ScreenMapper,
   dashOffset: number,
 ): void {
-  const z = Math.max(0.15, zoom);
-  const lw = Math.max(1, 1.5 / z);
-  const nubSize = Math.max(4, 8 / z);
+  const lw = 1.5;
+  const nubSize = 8;
+  const sx = mapper.toX(box.centerX);
+  const sy = mapper.toY(box.centerY);
+  const sw = box.width * mapper.scaleX;
+  const sh = box.height * mapper.scaleY;
 
   ctx.save();
-  ctx.translate(box.centerX, box.centerY);
+  ctx.translate(sx, sy);
   ctx.rotate(box.rotationRad);
 
-  const hw = box.width / 2;
-  const hh = box.height / 2;
+  const hw = sw / 2;
+  const hh = sh / 2;
 
-  // Marching-ants bounding rectangle
+  // Marching-ants bounding rectangle in crisp screen pixels
   ctx.lineWidth = lw;
   ctx.strokeStyle = "#0f172a";
-  ctx.strokeRect(-hw, -hh, box.width, box.height);
-  ctx.setLineDash([Math.max(3, 5 / z), Math.max(3, 5 / z)]);
+  ctx.strokeRect(-hw, -hh, sw, sh);
+  ctx.setLineDash([5, 5]);
   ctx.lineDashOffset = -dashOffset;
   ctx.strokeStyle = "#38bdf8";
-  ctx.strokeRect(-hw, -hh, box.width, box.height);
+  ctx.strokeRect(-hw, -hh, sw, sh);
   ctx.setLineDash([]);
 
   // 8 corner and edge resize handles
@@ -331,24 +344,24 @@ function drawTransformBoxOverlay(
     const hy = h.sy * hh;
     ctx.fillStyle = "#f8fafc";
     ctx.strokeStyle = "#0284c7";
-    ctx.lineWidth = lw;
+    ctx.lineWidth = 1.25;
     ctx.fillRect(hx - nubSize / 2, hy - nubSize / 2, nubSize, nubSize);
     ctx.strokeRect(hx - nubSize / 2, hy - nubSize / 2, nubSize, nubSize);
   }
   ctx.restore();
 
-  // Center Pivot crosshair & circle (drawn in world coordinates relative to box center)
-  const pivX = box.centerX + box.pivotOffsetX;
-  const pivY = box.centerY + box.pivotOffsetY;
-  const pivR = Math.max(4.5, 8 / z);
+  // Center Pivot crosshair & circle in crisp screen pixels
+  const pivX = mapper.toX(box.centerX + box.pivotOffsetX);
+  const pivY = mapper.toY(box.centerY + box.pivotOffsetY);
+  const pivR = 7.5;
 
   ctx.save();
-  if (Math.hypot(box.pivotOffsetX, box.pivotOffsetY) > 2) {
-    ctx.setLineDash([Math.max(2, 3 / z), Math.max(2, 3 / z)]);
+  if (Math.hypot(box.pivotOffsetX * mapper.scaleX, box.pivotOffsetY * mapper.scaleY) > 4) {
+    ctx.setLineDash([3, 3]);
     ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
-    ctx.lineWidth = lw * 0.85;
+    ctx.lineWidth = 1.2;
     ctx.beginPath();
-    ctx.moveTo(box.centerX, box.centerY);
+    ctx.moveTo(sx, sy);
     ctx.lineTo(pivX, pivY);
     ctx.stroke();
     ctx.setLineDash([]);
@@ -358,7 +371,7 @@ function drawTransformBoxOverlay(
   ctx.arc(pivX, pivY, pivR, 0, Math.PI * 2);
   ctx.fillStyle = "rgba(15, 23, 42, 0.72)";
   ctx.fill();
-  ctx.lineWidth = lw * 1.1;
+  ctx.lineWidth = 1.5;
   ctx.strokeStyle = "#f8fafc";
   ctx.stroke();
 
@@ -391,6 +404,8 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
   const hoverPtRef = useRef<{ x: number; y: number } | null>(null);
   const dashOffsetRef = useRef<number>(0);
   const containerOverlayRef = useRef<HTMLDivElement | null>(null);
+  const screenCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const maskBoundaryCacheRef = useRef<{ mask: Uint8Array; segs: Float32Array } | null>(null);
   const previewPillRef = useRef<HTMLDivElement | null>(null);
   const previewSwatchRef = useRef<HTMLSpanElement | null>(null);
   const previewTextRef = useRef<HTMLSpanElement | null>(null);
@@ -442,24 +457,132 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
   };
 
   const redrawOverlay = () => {
-    const canvas = overlayCanvasRef.current;
-    if (!canvas) return;
+    const imgCanvas = overlayCanvasRef.current;
     const transformBox = getVisibleTransformBox();
+    const drag = dragRef.current;
 
-    if (transformBox) {
-      const ctx = canvas.getContext("2d");
-      if (ctx) {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        drawTransformBoxOverlay(ctx, transformBox, zoom, dashOffsetRef.current);
+    // 1. Image-space canvas holds ONLY pixel-aligned fill tint + live raster Shape bitmap preview
+    if (imgCanvas) {
+      if (transformBox) {
+        imgCanvas.getContext("2d")?.clearRect(0, 0, imgCanvas.width, imgCanvas.height);
+      } else {
+        drawSelectionTintOnly(imgCanvas, session.selection);
+        if (drag?.kind === "draw_shape") {
+          const ictx = imgCanvas.getContext("2d");
+          if (ictx) {
+            const rect = makeShapeRect(
+              drag.startX,
+              drag.startY,
+              drag.curX,
+              drag.curY,
+              drag.shiftHeld,
+              drag.altHeld,
+            );
+            if (rect.w >= 1 && rect.h >= 1) {
+              drawStyledShape(ictx, rect.x, rect.y, rect.w, rect.h, {
+                template: toolSettings.shapeTemplate,
+                mode: toolSettings.shapeMode,
+                primaryColor:
+                  drag.button === 2 ? toolSettings.secondaryColor : toolSettings.primaryColor,
+                secondaryColor:
+                  drag.button === 2 ? toolSettings.primaryColor : toolSettings.secondaryColor,
+                strokeWidth: toolSettings.shapeStrokeWidth,
+                opacity: toolSettings.opacity / 100,
+              });
+            }
+          }
+        }
       }
+    }
+
+    // 2. Unscaled HiDPI screen-space canvas renders ALL lines, Bezier curves, handles & ants crisply at any zoom
+    const sCanvas = screenCanvasRef.current;
+    const hostEl = containerOverlayRef.current;
+    const imgEl = imageBoxRef.current;
+    if (!sCanvas || !hostEl || !imgEl) return;
+
+    const hostRect = hostEl.getBoundingClientRect();
+    const imgRect = imgEl.getBoundingClientRect();
+    if (hostRect.width <= 0 || hostRect.height <= 0 || imgRect.width <= 0 || imgRect.height <= 0) {
       return;
     }
 
-    drawSelectionOverlay(canvas, session.selection, zoom, dashOffsetRef.current);
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const targetW = Math.max(1, Math.round(hostRect.width * dpr));
+    const targetH = Math.max(1, Math.round(hostRect.height * dpr));
+    if (sCanvas.width !== targetW || sCanvas.height !== targetH) {
+      sCanvas.width = targetW;
+      sCanvas.height = targetH;
+    }
 
-    const drag = dragRef.current;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    const sctx = sCanvas.getContext("2d");
+    if (!sctx) return;
+    sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    sctx.clearRect(0, 0, hostRect.width, hostRect.height);
+
+    const scaleX = imgRect.width / Math.max(1, session.width);
+    const scaleY = imgRect.height / Math.max(1, session.height);
+    const offsetX = imgRect.left - hostRect.left;
+    const offsetY = imgRect.top - hostRect.top;
+    const mapper: ScreenMapper = {
+      offsetX,
+      offsetY,
+      scaleX,
+      scaleY,
+      toX: (ix) => offsetX + ix * scaleX,
+      toY: (iy) => offsetY + iy * scaleY,
+    };
+
+    if (transformBox) {
+      drawTransformBoxOverlay(sctx, transformBox, mapper, dashOffsetRef.current);
+      return;
+    }
+
+    // Active selection marching ants in crisp 1.25px screen pixels
+    if (session.selection) {
+      const sel = session.selection;
+      if (!sel.mask) {
+        const sx = mapper.toX(sel.bounds.x);
+        const sy = mapper.toY(sel.bounds.y);
+        const sw = sel.bounds.w * scaleX;
+        const sh = sel.bounds.h * scaleY;
+        sctx.save();
+        sctx.fillStyle = "rgba(56, 189, 248, 0.08)";
+        sctx.fillRect(sx, sy, sw, sh);
+        sctx.lineWidth = 1.25;
+        sctx.strokeStyle = "#0f172a";
+        sctx.strokeRect(sx + 0.5, sy + 0.5, Math.max(0, sw - 1), Math.max(0, sh - 1));
+        sctx.setLineDash([5, 5]);
+        sctx.lineDashOffset = -dashOffsetRef.current;
+        sctx.strokeStyle = "#f8fafc";
+        sctx.strokeRect(sx + 0.5, sy + 0.5, Math.max(0, sw - 1), Math.max(0, sh - 1));
+        sctx.restore();
+      } else {
+        if (maskBoundaryCacheRef.current?.mask !== sel.mask) {
+          maskBoundaryCacheRef.current = {
+            mask: sel.mask,
+            segs: extractMaskBoundarySegments(sel),
+          };
+        }
+        const segs = maskBoundaryCacheRef.current.segs;
+        if (segs.length >= 4) {
+          sctx.save();
+          sctx.beginPath();
+          for (let i = 0; i < segs.length; i += 4) {
+            sctx.moveTo(mapper.toX(segs[i]), mapper.toY(segs[i + 1]));
+            sctx.lineTo(mapper.toX(segs[i + 2]), mapper.toY(segs[i + 3]));
+          }
+          sctx.lineWidth = 1.3;
+          sctx.strokeStyle = "#0f172a";
+          sctx.stroke();
+          sctx.setLineDash([4, 4]);
+          sctx.lineDashOffset = -dashOffsetRef.current;
+          sctx.strokeStyle = "#f8fafc";
+          sctx.stroke();
+          sctx.restore();
+        }
+      }
+    }
 
     if (drag?.kind === "select_box") {
       const raw = makeRectFromPoints(
@@ -470,161 +593,159 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
         drag.shiftHeld,
       );
       const rect = clampRect(raw, session.width, session.height);
-      const lw = Math.max(1, 1.5 / Math.max(0.2, zoom));
-      ctx.save();
-      ctx.fillStyle =
+      const sx = mapper.toX(rect.x);
+      const sy = mapper.toY(rect.y);
+      const sw = rect.w * scaleX;
+      const sh = rect.h * scaleY;
+      sctx.save();
+      sctx.fillStyle =
         drag.selMode === "subtract" ? "rgba(244, 63, 94, 0.14)" : "rgba(56, 189, 248, 0.12)";
-      ctx.strokeStyle = drag.selMode === "subtract" ? "#fda4af" : "#f8fafc";
-      ctx.lineWidth = lw;
-      ctx.setLineDash([Math.max(3, 5 / zoom), Math.max(3, 5 / zoom)]);
+      sctx.strokeStyle = drag.selMode === "subtract" ? "#fda4af" : "#f8fafc";
+      sctx.lineWidth = 1.5;
+      sctx.setLineDash([5, 5]);
       if (drag.mode === "ellipse") {
-        ctx.beginPath();
-        ctx.ellipse(
-          rect.x + rect.w / 2,
-          rect.y + rect.h / 2,
-          rect.w / 2,
-          rect.h / 2,
-          0,
-          0,
-          Math.PI * 2,
-        );
-        ctx.fill();
-        ctx.stroke();
+        sctx.beginPath();
+        sctx.ellipse(sx + sw / 2, sy + sh / 2, sw / 2, sh / 2, 0, 0, Math.PI * 2);
+        sctx.fill();
+        sctx.stroke();
       } else {
-        ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
-        ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+        sctx.fillRect(sx, sy, sw, sh);
+        sctx.strokeRect(sx, sy, sw, sh);
       }
-      ctx.restore();
+      sctx.restore();
     } else if (drag?.kind === "select_lasso" && drag.points.length >= 2) {
-      const lw = Math.max(1, 1.5 / Math.max(0.2, zoom));
-      ctx.save();
-      ctx.strokeStyle = "#38bdf8";
-      ctx.lineWidth = lw;
-      ctx.setLineDash([Math.max(3, 5 / zoom), Math.max(3, 5 / zoom)]);
-      ctx.beginPath();
-      ctx.moveTo(drag.points[0].x, drag.points[0].y);
+      sctx.save();
+      sctx.strokeStyle = "#38bdf8";
+      sctx.lineWidth = 1.5;
+      sctx.setLineDash([5, 5]);
+      sctx.beginPath();
+      sctx.moveTo(mapper.toX(drag.points[0].x), mapper.toY(drag.points[0].y));
       for (let i = 1; i < drag.points.length; i++) {
-        ctx.lineTo(drag.points[i].x, drag.points[i].y);
+        sctx.lineTo(mapper.toX(drag.points[i].x), mapper.toY(drag.points[i].y));
       }
-      ctx.stroke();
-      ctx.restore();
+      sctx.stroke();
+      sctx.restore();
     } else if (toolSettings.tool === "select_bspline" && bsplineNodesRef.current.length > 0) {
       const nodes = bsplineNodesRef.current;
       const hover = hoverPtRef.current;
       const hoverNodeIdx = hover ? hitTestBSplineNode(nodes, hover.x, hover.y, zoom) : -1;
       const snapClose = nodes.length >= 3 && hoverNodeIdx === 0;
-      const previewNodes: BSplineNode[] =
+      const previewNodesImg: BSplineNode[] =
         drag?.kind === "bspline_node" || !hover || snapClose || hoverNodeIdx >= 0
           ? nodes
           : [...nodes, { x: hover.x, y: hover.y, sharp: bsplineNextCornerRef.current }];
 
-      const lw = Math.max(1, 1.5 / Math.max(0.2, zoom));
-      ctx.save();
-      if (traceClosedBSplinePath(ctx, previewNodes)) {
-        if (previewNodes.length >= 3) {
-          ctx.fillStyle = "rgba(56, 189, 248, 0.12)";
-          ctx.fill();
+      const previewNodesScreen: BSplineNode[] = previewNodesImg.map((p) => ({
+        x: mapper.toX(p.x),
+        y: mapper.toY(p.y),
+        sharp: p.sharp,
+      }));
+      const nodesScreen = nodes.map((p) => ({
+        x: mapper.toX(p.x),
+        y: mapper.toY(p.y),
+        sharp: p.sharp,
+      }));
+
+      sctx.save();
+      if (traceClosedBSplinePath(sctx, previewNodesScreen)) {
+        if (previewNodesScreen.length >= 3) {
+          sctx.fillStyle = "rgba(56, 189, 248, 0.12)";
+          sctx.fill();
         }
-        ctx.lineWidth = lw * 1.8;
-        ctx.strokeStyle = "rgba(15, 23, 42, 0.85)";
-        ctx.stroke();
-        ctx.lineWidth = lw;
-        ctx.strokeStyle = "#38bdf8";
-        ctx.stroke();
+        sctx.lineWidth = 2.6;
+        sctx.strokeStyle = "rgba(15, 23, 42, 0.85)";
+        sctx.stroke();
+        sctx.lineWidth = 1.5;
+        sctx.strokeStyle = "#38bdf8";
+        sctx.stroke();
       }
 
-      // Control cage guide lines connecting control vertices
-      if (previewNodes.length >= 2) {
-        ctx.beginPath();
-        ctx.moveTo(previewNodes[0].x, previewNodes[0].y);
-        for (let i = 1; i < previewNodes.length; i++) {
-          ctx.lineTo(previewNodes[i].x, previewNodes[i].y);
+      // Dashed control cage lines in crisp screen pixels
+      if (previewNodesScreen.length >= 2) {
+        sctx.beginPath();
+        sctx.moveTo(previewNodesScreen[0].x, previewNodesScreen[0].y);
+        for (let i = 1; i < previewNodesScreen.length; i++) {
+          sctx.lineTo(previewNodesScreen[i].x, previewNodesScreen[i].y);
         }
-        if (previewNodes.length >= 3) ctx.closePath();
-        ctx.lineWidth = Math.max(0.75, 1 / Math.max(0.25, zoom));
-        ctx.setLineDash([Math.max(3, 4 / zoom), Math.max(3, 4 / zoom)]);
-        ctx.strokeStyle = "rgba(148, 163, 184, 0.65)";
-        ctx.stroke();
-        ctx.setLineDash([]);
+        if (previewNodesScreen.length >= 3) sctx.closePath();
+        sctx.lineWidth = 1;
+        sctx.setLineDash([4, 4]);
+        sctx.strokeStyle = "rgba(148, 163, 184, 0.7)";
+        sctx.stroke();
+        sctx.setLineDash([]);
       }
 
-      // Draw Corel-style CV handles (circle = smooth, diamond = sharp corner)
-      const r = Math.max(3, 4.5 / Math.max(0.25, zoom));
-      for (let i = 0; i < nodes.length; i++) {
-        const pt = nodes[i];
+      // Crisp screen-pixel CV handles (circle = smooth, diamond = sharp corner)
+      const r = 4.5;
+      for (let i = 0; i < nodesScreen.length; i++) {
+        const pt = nodesScreen[i];
         const isFirstClose = i === 0 && snapClose;
         const isHot = i === hoverNodeIdx;
-        ctx.beginPath();
+        sctx.beginPath();
         if (pt.sharp) {
-          ctx.moveTo(pt.x, pt.y - r * 1.25);
-          ctx.lineTo(pt.x + r * 1.25, pt.y);
-          ctx.lineTo(pt.x, pt.y + r * 1.25);
-          ctx.lineTo(pt.x - r * 1.25, pt.y);
-          ctx.closePath();
-          ctx.fillStyle = isHot ? "#fde68a" : "#fbbf24";
-          ctx.strokeStyle = "#0f172a";
+          sctx.moveTo(pt.x, pt.y - r * 1.25);
+          sctx.lineTo(pt.x + r * 1.25, pt.y);
+          sctx.lineTo(pt.x, pt.y + r * 1.25);
+          sctx.lineTo(pt.x - r * 1.25, pt.y);
+          sctx.closePath();
+          sctx.fillStyle = isHot ? "#fde68a" : "#fbbf24";
+          sctx.strokeStyle = "#0f172a";
         } else {
-          ctx.arc(pt.x, pt.y, isFirstClose ? r * 1.45 : r, 0, Math.PI * 2);
-          ctx.fillStyle = isFirstClose ? "#34d399" : isHot ? "#7dd3fc" : "#0f172a";
-          ctx.strokeStyle = isFirstClose ? "#022c22" : "#38bdf8";
+          sctx.arc(pt.x, pt.y, isFirstClose ? r * 1.45 : r, 0, Math.PI * 2);
+          sctx.fillStyle = isFirstClose ? "#34d399" : isHot ? "#7dd3fc" : "#0f172a";
+          sctx.strokeStyle = isFirstClose ? "#022c22" : "#38bdf8";
         }
-        ctx.lineWidth = lw;
-        ctx.fill();
-        ctx.stroke();
+        sctx.lineWidth = 1.5;
+        sctx.fill();
+        sctx.stroke();
       }
-      ctx.restore();
-    } else if (drag?.kind === "draw_shape") {
-      const rect = makeShapeRect(
-        drag.startX,
-        drag.startY,
-        drag.curX,
-        drag.curY,
-        drag.shiftHeld,
-        drag.altHeld,
-      );
-      if (rect.w >= 1 && rect.h >= 1) {
-        drawStyledShape(ctx, rect.x, rect.y, rect.w, rect.h, {
-          template: toolSettings.shapeTemplate,
-          mode: toolSettings.shapeMode,
-          primaryColor:
-            drag.button === 2 ? toolSettings.secondaryColor : toolSettings.primaryColor,
-          secondaryColor:
-            drag.button === 2 ? toolSettings.primaryColor : toolSettings.secondaryColor,
-          strokeWidth: toolSettings.shapeStrokeWidth,
-          opacity: toolSettings.opacity / 100,
-        });
-      }
+      sctx.restore();
     }
 
-    // Hover brush/eraser preview circle
+    // Hover brush / pencil / eraser preview reticle in crisp screen pixels
     const hover = hoverPtRef.current;
     const t = toolSettings.tool;
     if (hover && !isPanPassive && (t === "brush" || t === "pencil" || t === "eraser")) {
-      const lw = Math.max(0.8, 1.2 / Math.max(0.25, zoom));
       const size = t === "pencil" ? Math.max(1, Math.round(toolSettings.brushSize)) : toolSettings.brushSize;
-      ctx.save();
-      ctx.lineWidth = lw;
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+      sctx.save();
+      sctx.lineWidth = 1.2;
       if (t === "pencil") {
-        const px = Math.floor(hover.x - size / 2);
-        const py = Math.floor(hover.y - size / 2);
-        ctx.strokeRect(px, py, size, size);
+        const px = mapper.toX(Math.floor(hover.x - size / 2));
+        const py = mapper.toY(Math.floor(hover.y - size / 2));
+        const sw = size * scaleX;
+        const sh = size * scaleY;
+        sctx.strokeStyle = "rgba(15, 23, 42, 0.75)";
+        sctx.strokeRect(px - 0.5, py - 0.5, sw + 1, sh + 1);
+        sctx.strokeStyle = "rgba(255, 255, 255, 0.92)";
+        sctx.strokeRect(px, py, sw, sh);
       } else {
-        ctx.beginPath();
-        ctx.arc(hover.x, hover.y, Math.max(0.5, size / 2), 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.strokeStyle = "rgba(15, 23, 42, 0.7)";
-        ctx.beginPath();
-        ctx.arc(hover.x, hover.y, Math.max(0.5, size / 2 + lw), 0, Math.PI * 2);
-        ctx.stroke();
+        const cx = mapper.toX(hover.x);
+        const cy = mapper.toY(hover.y);
+        const rad = Math.max(2, (size / 2) * scaleX);
+        sctx.strokeStyle = "rgba(15, 23, 42, 0.75)";
+        sctx.beginPath();
+        sctx.arc(cx, cy, rad + 1, 0, Math.PI * 2);
+        sctx.stroke();
+        sctx.strokeStyle = "rgba(255, 255, 255, 0.92)";
+        sctx.beginPath();
+        sctx.arc(cx, cy, rad, 0, Math.PI * 2);
+        sctx.stroke();
       }
-      ctx.restore();
+      sctx.restore();
     }
   };
 
   useEffect(() => {
     redrawOverlay();
   });
+
+  useEffect(() => {
+    const el = containerOverlayRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => redrawOverlay());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const commitBSplineDraft = (explicitNodes?: BSplineNode[]) => {
     const nodes = explicitNodes ?? bsplineNodesRef.current;
@@ -708,9 +829,9 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [toolSettings.tool]);
 
-  // Gentle marching ants for non-masked selection or active Transform box
+  // Gentle marching ants for active selection or Transform box
   useEffect(() => {
-    const animateBox = Boolean(session.floating || (session.selection && !session.selection.mask));
+    const animateBox = Boolean(session.floating || session.selection);
     if (!animateBox) return;
     const id = window.setInterval(() => {
       dashOffsetRef.current = (dashOffsetRef.current + 1.5) % 1000;
@@ -1368,6 +1489,11 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       if (nodes.length === 0) {
         bsplineBaseSelRef.current = session.selection;
         bsplineSelModeRef.current = selMode;
+      } else {
+        const last = nodes[nodes.length - 1];
+        if (nodes.length >= 3 && Math.hypot(x - last.x, y - last.y) * Math.max(0.25, zoom) < 3) {
+          return;
+        }
       }
       const nextNodes: BSplineNode[] = [
         ...nodes,
@@ -1754,6 +1880,14 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerLeave={handlePointerLeave}
+      onDoubleClick={(e) => {
+        if (isPanPassive) return;
+        if (toolSettings.tool === "select_bspline" && bsplineNodesRef.current.length >= 3) {
+          e.preventDefault();
+          e.stopPropagation();
+          commitBSplineDraft();
+        }
+      }}
       style={{
         cursor: isPanPassive ? "grab" : hoverCursor,
       }}
@@ -1761,6 +1895,11 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
         isPanPassive ? "pointer-events-none" : ""
       }`}
     >
+      <canvas
+        ref={screenCanvasRef}
+        className="pointer-events-none absolute inset-0 w-full h-full z-20"
+      />
+
       {/* Floating Corel-style B-Spline Drafting Bar */}
       {toolSettings.tool === "select_bspline" && bsplineNodes.length > 0 && (
         <div

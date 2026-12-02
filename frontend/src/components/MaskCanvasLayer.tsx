@@ -276,37 +276,33 @@ export const MaskCanvasLayer = forwardRef<MaskCanvasHandle, MaskCanvasLayerProps
           className={`block w-full h-full ${isBrush ? "cursor-none" : "cursor-crosshair"}`}
         />
 
-        {/* Brush Circle Reticle */}
-        {isBrush && cursorPos && (
-          <div
-            style={{
-              left: cursorPos.x - editor.brushSize / 2,
-              top: cursorPos.y - editor.brushSize / 2,
-              width: editor.brushSize,
-              height: editor.brushSize,
-              borderWidth: `${Math.max(1, 1.5 / zoom)}px`,
-            }}
-            className={`absolute rounded-full pointer-events-none border ${
-              editor.mode === "erase"
-                ? "border-rose-400 bg-rose-500/10"
-                : "border-emerald-400 bg-emerald-500/10"
-            }`}
-          />
-        )}
-
-        {/* Lasso Polygon Preview */}
-        {lassoPoints.length > 1 && (
+        {/* Crisp Non-Scaling SVG Brush Reticle & Lasso Preview */}
+        {((isBrush && cursorPos) || lassoPoints.length > 1) && (
           <svg
             viewBox={`0 0 ${width} ${height}`}
             className="absolute inset-0 w-full h-full pointer-events-none"
           >
-            <polygon
-              points={lassoPoints.map((p) => `${p.x},${p.y}`).join(" ")}
-              fill={editor.mode === "lasso-erase" ? "rgba(244,63,94,0.22)" : "rgba(16,185,129,0.22)"}
-              stroke={editor.mode === "lasso-erase" ? "#fb7185" : "#34d399"}
-              strokeWidth={Math.max(1, 2 / zoom)}
-              strokeDasharray={`${Math.max(2, 5 / zoom)} ${Math.max(2, 4 / zoom)}`}
-            />
+            {isBrush && cursorPos && (
+              <circle
+                cx={cursorPos.x}
+                cy={cursorPos.y}
+                r={Math.max(0.5, editor.brushSize / 2)}
+                vectorEffect="non-scaling-stroke"
+                fill={editor.mode === "erase" ? "rgba(244,63,94,0.12)" : "rgba(16,185,129,0.12)"}
+                stroke={editor.mode === "erase" ? "#fb7185" : "#34d399"}
+                strokeWidth={Math.max(1.2, Math.min(2, 1.5 + 0 * zoom))}
+              />
+            )}
+            {lassoPoints.length > 1 && (
+              <polygon
+                points={lassoPoints.map((p) => `${p.x},${p.y}`).join(" ")}
+                vectorEffect="non-scaling-stroke"
+                fill={editor.mode === "lasso-erase" ? "rgba(244,63,94,0.22)" : "rgba(16,185,129,0.22)"}
+                stroke={editor.mode === "lasso-erase" ? "#fb7185" : "#34d399"}
+                strokeWidth={1.75}
+                strokeDasharray="5 4"
+              />
+            )}
           </svg>
         )}
       </div>

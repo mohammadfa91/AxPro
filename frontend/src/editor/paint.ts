@@ -494,6 +494,108 @@ export function stampBrushDot(
   ctx.restore();
 }
 
+/**
+ * Extracts merged horizontal & vertical boundary pixel segments along the 50% contour (`mask >= 128`)
+ * in image coordinates (`[x0, y0, x1, y1, ...]`) so overlays can stroke razor-sharp screen-space lines at any zoom.
+ */
+export function extractMaskBoundarySegments(selection: EditSelection): Float32Array {
+  const { width: w, height: h, bounds, mask } = selection;
+  if (!mask) {
+    const { x, y, w: bw, h: bh } = bounds;
+    return new Float32Array([
+      x, y, x + bw, y,
+      x, y + bh, x + bw, y + bh,
+      x, y, x, y + bh,
+      x + bw, y, x + bw, y + bh,
+    ]);
+  }
+
+  const segs: number[] = [];
+  const x0 = Math.max(0, bounds.x);
+  const y0 = Math.max(0, bounds.y);
+  const x1 = Math.min(w, bounds.x + bounds.w);
+  const y1 = Math.min(h, bounds.y + bounds.h);
+  const inside = (x: number, y: number): boolean =>
+    x >= 0 && y >= 0 && x < w && y < h && mask[y * w + x] >= 128;
+
+  // Horizontal runs (top and bottom pixel boundaries)
+  for (let y = y0; y < y1; y++) {
+    let runTopStart = -1;
+    let runBotStart = -1;
+    for (let x = x0; x <= x1; x++) {
+      const cur = x < x1 && inside(x, y);
+      const needTop = cur && !inside(x, y - 1);
+      const needBot = cur && !inside(x, y + 1);
+
+      if (needTop && runTopStart < 0) runTopStart = x;
+      else if (!needTop && runTopStart >= 0) {
+        segs.push(runTopStart, y, x, y);
+        runTopStart = -1;
+      }
+
+      if (needBot && runBotStart < 0) runBotStart = x;
+      else if (!needBot && runBotStart >= 0) {
+        segs.push(runBotStart, y + 1, x, y + 1);
+        runBotStart = -1;
+      }
+    }
+  }
+
+  // Vertical runs (left and right pixel boundaries)
+  for (let x = x0; x < x1; x++) {
+    let runLeftStart = -1;
+    let runRightStart = -1;
+    for (let y = y0; y <= y1; y++) {
+      const cur = y < y1 && inside(x, y);
+      const needLeft = cur && !inside(x - 1, y);
+      const needRight = cur && !inside(x + 1, y);
+
+      if (needLeft && runLeftStart < 0) runLeftStart = y;
+      else if (!needLeft && runLeftStart >= 0) {
+        segs.push(x, runLeftStart, x, y);
+        runLeftStart = -1;
+      }
+
+      if (needRight && runRightStart < 0) runRightStart = y;
+      else if (!needRight && runRightStart >= 0) {
+        segs.push(x + 1, runRightStart, x + 1, y);
+        runRightStart = -1;
+      }
+    }
+  }
+
+  return new Float32Array(segs);
+}
+
+/** Draws only the subtle pixel-aligned selection fill tint onto the image-space overlay canvas. */
+export function drawSelectionTintOnly(
+  overlayCanvas: HTMLCanvasElement,
+  selection: EditSelection | null,
+): void {
+  const ctx = overlayCanvas.getContext("2d");
+  if (!ctx) return;
+  const w = overlayCanvas.width;
+  const h = overlayCanvas.height;
+  ctx.clearRect(0, 0, w, h);
+  if (!selection?.mask) return;
+
+  const { bounds, mask } = selection;
+  const img = ctx.createImageData(w, h);
+  const dst = img.data;
+  for (let y = bounds.y; y < bounds.y + bounds.h; y++) {
+    for (let x = bounds.x; x < bounds.x + bounds.w; x++) {
+      const m = mask[y * w + x];
+      if (!m) continue;
+      const i4 = (y * w + x) * 4;
+      dst[i4] = 56;
+      dst[i4 + 1] = 189;
+      dst[i4 + 2] = 248;
+      dst[i4 + 3] = Math.round((26 * m) / 255);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
 export function drawSelectionOverlay(
   overlayCanvas: HTMLCanvasElement,
   selection: EditSelection | null,
