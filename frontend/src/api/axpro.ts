@@ -805,7 +805,7 @@ export const AXPRO_GITHUB_REPO_URL = "https://github.com/mohammadfa91/AxPro";
 export const AXPRO_GITHUB_RELEASES_URL = "https://github.com/mohammadfa91/AxPro/releases";
 
 export async function getAppVersion(): Promise<string> {
-  if (!isTauriRuntime()) return "0.1.3";
+  if (!isTauriRuntime()) return "0.1.4";
   return invoke<string>("get_app_version");
 }
 
