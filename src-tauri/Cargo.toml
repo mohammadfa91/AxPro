@@ -1,6 +1,6 @@
 [package]
 name = "axpro"
-version = "0.1.2"
+version = "0.1.3"
 description = "AxPro photo viewer and image processing workbench"
 authors = ["AxPro"]
 edition = "2021"
