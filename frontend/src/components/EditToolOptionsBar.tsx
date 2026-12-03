@@ -36,6 +36,7 @@ const TOOL_NAMES: Record<EditToolSettings["tool"], string> = {
   eraser: "Eraser",
   bucket: "Paint Bucket",
   eyedropper: "Eyedropper",
+  line: "Straight Line",
   shape: "Shapes",
   text: "Text",
 };
@@ -96,6 +97,7 @@ export function EditToolOptionsBar({
   onUpdateSession,
 }: EditToolOptionsBarProps) {
   const t = settings.tool;
+  const showLineControls = t === "line" || (t === "move" && Boolean(floating?.lineMeta));
   const showShapeControls = t === "shape" || (t === "move" && Boolean(floating?.shapeMeta));
   const showTextControls = t === "text" || (t === "move" && Boolean(floating?.textMeta));
   const showSize = t === "brush" || t === "pencil" || t === "eraser";
@@ -105,6 +107,7 @@ export function EditToolOptionsBar({
     t === "pencil" ||
     t === "eraser" ||
     t === "bucket" ||
+    showLineControls ||
     showShapeControls ||
     showTextControls;
   const showTolerance = t === "bucket" || t === "wand";
@@ -250,10 +253,29 @@ export function EditToolOptionsBar({
             Drag to pan · Wheel to zoom · Hold Alt in paint tools to pick color
           </span>
         )}
-        {t === "move" && !showShapeControls && !showTextControls && (
+        {t === "move" && !showShapeControls && !showTextControls && !showLineControls && (
           <span className="text-neutral-400">
-            Drag inside to move · Edge/corner handles resize · Center circle = pivot · Drag outside corners to rotate
+            Drag inside to move · Edge/corner handles resize · Dbl-Click = Pivot · Drag outside to rotate
           </span>
+        )}
+        {showLineControls && (
+          <div className="flex items-center gap-2.5">
+            <label className="flex items-center gap-1.5 text-neutral-300">
+              <span className="text-neutral-400">Width</span>
+              <input
+                type="range"
+                min={1}
+                max={64}
+                value={settings.lineWidth}
+                onChange={(e) => onChange({ ...settings, lineWidth: Number(e.target.value) })}
+                className="w-20 accent-sky-400 cursor-pointer"
+              />
+              <span className="font-mono text-sky-300 w-7">{settings.lineWidth}px</span>
+            </label>
+            <span className="text-neutral-500 hidden xl:inline">
+              Drag to draw · Drag Start/End handles to adjust · Shift = Snap 15° · Enter / Click outside = Done
+            </span>
+          </div>
         )}
         {t === "eyedropper" && (
           <div className="flex items-center gap-2 text-neutral-400">

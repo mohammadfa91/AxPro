@@ -9,6 +9,7 @@ import {
   Pencil,
   Pipette,
   Shapes,
+  Slash,
   SplinePointer,
   SquareDashed,
   Type,
@@ -26,10 +27,10 @@ const TOOL_GROUPS: Array<
 > = [
   [
     { id: "hand", label: "Pan / View (Hold Space anytime)", shortcut: "H", icon: Hand },
-    { id: "move", label: "Move Layer / Selection", shortcut: "V", icon: Move },
+    { id: "move", label: "Move Layer / Selection (M5)", shortcut: "V / Mouse5", icon: Move },
   ],
   [
-    { id: "select_rect", label: "Rectangle Select", shortcut: "M", icon: SquareDashed },
+    { id: "select_rect", label: "Rectangle Select (M4)", shortcut: "M / Mouse4", icon: SquareDashed },
     { id: "select_ellipse", label: "Ellipse Select", icon: CircleDashed },
     { id: "select_lasso", label: "Lasso Select", shortcut: "L", icon: Lasso },
     { id: "select_bspline", label: "B-Spline Select (Corel-style)", shortcut: "K", icon: SplinePointer },
@@ -43,6 +44,7 @@ const TOOL_GROUPS: Array<
     { id: "eyedropper", label: "Eyedropper (Alt+Click in paint)", shortcut: "I", icon: Pipette },
   ],
   [
+    { id: "line", label: "Straight Line (Editable Endpoints)", shortcut: "D", icon: Slash },
     { id: "shape", label: "Shapes (Filled / Outline / Both)", shortcut: "O", icon: Shapes },
     { id: "text", label: "Text Tool (Draw on active layer)", shortcut: "T", icon: Type },
   ],

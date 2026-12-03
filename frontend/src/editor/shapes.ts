@@ -1,4 +1,4 @@
-import type { ShapeDrawMode, ShapeTemplateId } from "./types";
+import type { LineToolMeta, ShapeDrawMode, ShapeTemplateId } from "./types";
 
 export interface ShapeTemplateSpec {
   id: ShapeTemplateId;
@@ -251,4 +251,56 @@ export function buildShapeFloatingBitmap(
     drawStyledShape(ctx, 0, 0, w, h, opts);
   }
   return canvas;
+}
+
+/** Draws a crisp straight line with round end caps between two canvas coordinates. */
+export function drawStyledLine(
+  ctx: CanvasRenderingContext2D,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  opts: { color: string; strokeWidth: number; opacity?: number },
+): void {
+  ctx.save();
+  if (opts.opacity !== undefined && opts.opacity < 1) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, opts.opacity));
+  }
+  ctx.strokeStyle = opts.color;
+  ctx.lineWidth = Math.max(1, opts.strokeWidth);
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+/** Builds a tightly cropped floating bitmap for a live straight line and its canvas bounds. */
+export function buildLineFloatingBitmap(meta: LineToolMeta): {
+  bitmap: HTMLCanvasElement;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+} {
+  const pad = Math.ceil(Math.max(1, meta.strokeWidth) / 2) + 2;
+  const minX = Math.floor(Math.min(meta.x1, meta.x2)) - pad;
+  const minY = Math.floor(Math.min(meta.y1, meta.y2)) - pad;
+  const maxX = Math.ceil(Math.max(meta.x1, meta.x2)) + pad;
+  const maxY = Math.ceil(Math.max(meta.y1, meta.y2)) + pad;
+  const width = Math.max(1, maxX - minX);
+  const height = Math.max(1, maxY - minY);
+  const bitmap = document.createElement("canvas");
+  bitmap.width = width;
+  bitmap.height = height;
+  const ctx = bitmap.getContext("2d");
+  if (ctx) {
+    drawStyledLine(ctx, meta.x1 - minX, meta.y1 - minY, meta.x2 - minX, meta.y2 - minY, {
+      color: meta.color,
+      strokeWidth: meta.strokeWidth,
+      opacity: meta.opacity,
+    });
+  }
+  return { bitmap, x: minX, y: minY, width, height };
 }

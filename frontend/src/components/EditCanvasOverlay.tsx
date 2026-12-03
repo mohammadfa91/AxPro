@@ -7,6 +7,7 @@ import type {
   EditSession,
   EditToolSettings,
   FloatingSelectionState,
+  LineToolMeta,
   SelectionRect,
   ShapeToolMeta,
   TextToolMeta,
@@ -18,8 +19,10 @@ import {
   commitLayerPatch,
   liftFloatingSelection,
   mountFloatingBitmap,
+  mountLineFloating,
   renderFloatingToCanvas,
   stepFloatingTransform,
+  updateFloatingLineMeta,
   updateFloatingTextMeta,
 } from "../editor/composite";
 import {
@@ -28,7 +31,12 @@ import {
   hitTestBSplineNode,
   traceClosedBSplinePath,
 } from "../editor/bspline";
-import { buildShapeFloatingBitmap, drawStyledShape } from "../editor/shapes";
+import {
+  buildLineFloatingBitmap,
+  buildShapeFloatingBitmap,
+  drawStyledLine,
+  drawStyledShape,
+} from "../editor/shapes";
 import { buildTextFloatingBitmap } from "../editor/textLayer";
 import {
   buildBSplineSelection,
@@ -156,6 +164,28 @@ type DragAction =
       shiftHeld: boolean;
       altHeld: boolean;
       baseSession: EditSession;
+    }
+  | {
+      kind: "draw_line";
+      pointerId: number;
+      button: number;
+      startX: number;
+      startY: number;
+      curX: number;
+      curY: number;
+      shiftHeld: boolean;
+      moved: boolean;
+      baseSession: EditSession;
+    }
+  | {
+      kind: "edit_line";
+      pointerId: number;
+      part: "p1" | "p2" | "move";
+      startX: number;
+      startY: number;
+      origFloating: FloatingSelectionState;
+      liveMeta: LineToolMeta;
+      moved: boolean;
     };
 
 const HANDLE_SPECS: Array<{ id: HandleId; sx: -1 | 0 | 1; sy: -1 | 0 | 1 }> = [
@@ -257,14 +287,17 @@ function hitTestMoveBox(
   py: number,
   box: TransformBox,
   zoom: number,
+  allowPivot = false,
 ): MoveHitTarget {
   const tol = Math.max(5, 11 / Math.max(0.2, zoom));
 
-  // 1. Center Pivot handle
-  const pivX = box.centerX + box.pivotOffsetX;
-  const pivY = box.centerY + box.pivotOffsetY;
-  if (Math.hypot(px - pivX, py - pivY) <= tol * 1.25) {
-    return { kind: "pivot" };
+  // 1. Center Pivot handle (only interactive when pivot edit mode is active via double-click)
+  if (allowPivot) {
+    const pivX = box.centerX + box.pivotOffsetX;
+    const pivY = box.centerY + box.pivotOffsetY;
+    if (Math.hypot(px - pivX, py - pivY) <= tol * 1.25) {
+      return { kind: "pivot" };
+    }
   }
 
   // 2. 8 Resize Handles
@@ -288,6 +321,58 @@ function hitTestMoveBox(
     return { kind: "translate" };
   }
   return { kind: "rotate" };
+}
+
+function snapLineEndpoint(
+  anchorX: number,
+  anchorY: number,
+  targetX: number,
+  targetY: number,
+  shiftHeld: boolean,
+): { x: number; y: number } {
+  if (!shiftHeld) {
+    return { x: Math.round(targetX), y: Math.round(targetY) };
+  }
+  const dx = targetX - anchorX;
+  const dy = targetY - anchorY;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-3) return { x: Math.round(anchorX), y: Math.round(anchorY) };
+  const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 12)) * (Math.PI / 12);
+  return {
+    x: Math.round(anchorX + Math.cos(angle) * len),
+    y: Math.round(anchorY + Math.sin(angle) * len),
+  };
+}
+
+function distToSegment(
+  px: number,
+  py: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+): number {
+  const vx = x2 - x1;
+  const vy = y2 - y1;
+  const lenSq = vx * vx + vy * vy;
+  if (lenSq < 1e-4) return Math.hypot(px - x1, py - y1);
+  const t = Math.max(0, Math.min(1, ((px - x1) * vx + (py - y1) * vy) / lenSq));
+  return Math.hypot(px - (x1 + t * vx), py - (y1 + t * vy));
+}
+
+function hitTestLineHandles(
+  px: number,
+  py: number,
+  meta: LineToolMeta,
+  zoom: number,
+): "p1" | "p2" | "move" | null {
+  const tol = Math.max(6, 11 / Math.max(0.25, zoom));
+  if (Math.hypot(px - meta.x1, py - meta.y1) <= tol) return "p1";
+  if (Math.hypot(px - meta.x2, py - meta.y2) <= tol) return "p2";
+  if (distToSegment(px, py, meta.x1, meta.y1, meta.x2, meta.y2) <= Math.max(tol, meta.strokeWidth / 2 + 4)) {
+    return "move";
+  }
+  return null;
 }
 
 function cursorForResizeHandle(sx: -1 | 0 | 1, sy: -1 | 0 | 1, rotRad: number): string {
@@ -314,6 +399,7 @@ function drawTransformBoxOverlay(
   box: TransformBox,
   mapper: ScreenMapper,
   dashOffset: number,
+  showPivot = false,
 ): void {
   const lw = 1.5;
   const nubSize = 8;
@@ -351,7 +437,8 @@ function drawTransformBoxOverlay(
   }
   ctx.restore();
 
-  // Center Pivot crosshair & circle in crisp screen pixels
+  // Center Pivot crosshair & circle (shown only when double-clicked into pivot edit mode)
+  if (!showPivot) return;
   const pivX = mapper.toX(box.centerX + box.pivotOffsetX);
   const pivY = mapper.toY(box.centerY + box.pivotOffsetY);
   const pivR = 7.5;
@@ -417,6 +504,9 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
   const [bsplineNextCorner, setBsplineNextCorner] = useState(false);
   const bsplineNextCornerRef = useRef(false);
   bsplineNextCornerRef.current = bsplineNextCorner;
+  const [pivotEditMode, setPivotEditMode] = useState(false);
+  const pivotEditModeRef = useRef(false);
+  pivotEditModeRef.current = pivotEditMode;
   const bsplineBaseSelRef = useRef<EditSelection | null>(null);
   const bsplineSelModeRef = useRef<SelectionCombineMode>("replace");
   const sessionRef = useRef(session);
@@ -433,9 +523,11 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
 
   const isPanPassive = spacePanning || toolSettings.tool === "hand";
 
-  // Active box for Move handles (live drag box > session.floating > active selection in Move mode)
+  // Active box for Move handles (excluded when active floating element is a 2-point Straight Line)
   const getVisibleTransformBox = (): TransformBox | null => {
     const drag = dragRef.current;
+    if (drag?.kind === "edit_line" || drag?.kind === "draw_line") return null;
+    if (session.floating?.lineMeta) return null;
     if (drag?.kind === "transform") {
       return drag.liveFloating;
     }
@@ -492,6 +584,15 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
               });
             }
           }
+        } else if (drag?.kind === "draw_line") {
+          const ictx = imgCanvas.getContext("2d");
+          if (ictx) {
+            drawStyledLine(ictx, drag.startX, drag.startY, drag.curX, drag.curY, {
+              color: drag.button === 2 ? toolSettings.secondaryColor : toolSettings.primaryColor,
+              strokeWidth: toolSettings.lineWidth,
+              opacity: toolSettings.opacity / 100,
+            });
+          }
         }
       }
     }
@@ -535,7 +636,59 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     };
 
     if (transformBox) {
-      drawTransformBoxOverlay(sctx, transformBox, mapper, dashOffsetRef.current);
+      drawTransformBoxOverlay(
+        sctx,
+        transformBox,
+        mapper,
+        dashOffsetRef.current,
+        pivotEditModeRef.current,
+      );
+      return;
+    }
+
+    const activeLineMeta =
+      drag?.kind === "edit_line"
+        ? drag.liveMeta
+        : drag?.kind === "draw_line"
+          ? {
+              x1: drag.startX,
+              y1: drag.startY,
+              x2: drag.curX,
+              y2: drag.curY,
+              color: toolSettings.primaryColor,
+              strokeWidth: toolSettings.lineWidth,
+              opacity: toolSettings.opacity / 100,
+            }
+          : session.floating?.lineMeta ?? null;
+
+    if (activeLineMeta) {
+      const sx1 = mapper.toX(activeLineMeta.x1);
+      const sy1 = mapper.toY(activeLineMeta.y1);
+      const sx2 = mapper.toX(activeLineMeta.x2);
+      const sy2 = mapper.toY(activeLineMeta.y2);
+      sctx.save();
+      sctx.setLineDash([4, 4]);
+      sctx.lineWidth = 1.25;
+      sctx.strokeStyle = "rgba(56, 189, 248, 0.85)";
+      sctx.beginPath();
+      sctx.moveTo(sx1, sy1);
+      sctx.lineTo(sx2, sy2);
+      sctx.stroke();
+      sctx.setLineDash([]);
+
+      for (const [hx, hy, fill, ring] of [
+        [sx1, sy1, "#34d399", "#0f172a"],
+        [sx2, sy2, "#38bdf8", "#0f172a"],
+      ] as const) {
+        sctx.beginPath();
+        sctx.arc(hx, hy, 5.5, 0, Math.PI * 2);
+        sctx.fillStyle = fill;
+        sctx.fill();
+        sctx.lineWidth = 1.75;
+        sctx.strokeStyle = ring;
+        sctx.stroke();
+      }
+      sctx.restore();
       return;
     }
 
@@ -790,6 +943,26 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     redrawOverlay();
   };
 
+  // Reset pivot edit mode when leaving Move tool or clearing floating selection
+  useEffect(() => {
+    if (toolSettings.tool !== "move" || (!session.floating && !session.selection)) {
+      setPivotEditMode(false);
+    }
+  }, [toolSettings.tool, session.floating, session.selection]);
+
+  useEffect(() => {
+    if (toolSettings.tool !== "move") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && pivotEditModeRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+        setPivotEditMode(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [toolSettings.tool]);
+
   // Clear B-Spline draft when switching tools or image, and handle Enter/Esc/Backspace/V
   useEffect(() => {
     if (toolSettings.tool !== "select_bspline" && bsplineNodesRef.current.length > 0) {
@@ -951,6 +1124,19 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
         drag.altHeld,
       );
       liveSelection = rect.w >= 1 && rect.h >= 1 ? rect : null;
+    } else if (drag?.kind === "draw_line" || drag?.kind === "edit_line") {
+      const lx1 = drag.kind === "draw_line" ? drag.startX : drag.liveMeta.x1;
+      const ly1 = drag.kind === "draw_line" ? drag.startY : drag.liveMeta.y1;
+      const lx2 = drag.kind === "draw_line" ? drag.curX : drag.liveMeta.x2;
+      const ly2 = drag.kind === "draw_line" ? drag.curY : drag.liveMeta.y2;
+      const x0 = Math.min(lx1, lx2);
+      const y0 = Math.min(ly1, ly2);
+      liveSelection = {
+        x: Math.round(x0),
+        y: Math.round(y0),
+        w: Math.max(1, Math.round(Math.abs(lx2 - lx1))),
+        h: Math.max(1, Math.round(Math.abs(ly2 - ly1))),
+      };
     } else if (drag?.kind === "transform") {
       const f = drag.liveFloating;
       liveTransform = {
@@ -1199,6 +1385,19 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       setHoverCursor("grab");
       return;
     }
+    if ((toolSettings.tool === "line" || toolSettings.tool === "move") && session.floating?.lineMeta) {
+      const hit = hitTestLineHandles(x, y, session.floating.lineMeta, zoom);
+      if (hit === "p1" || hit === "p2") {
+        setHoverCursor("grab");
+        return;
+      }
+      if (hit === "move") {
+        setHoverCursor("move");
+        return;
+      }
+      setHoverCursor("crosshair");
+      return;
+    }
     if (
       toolSettings.tool === "move" ||
       ((toolSettings.tool === "shape" || toolSettings.tool === "text") && session.floating)
@@ -1210,7 +1409,7 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
         );
         return;
       }
-      const hit = hitTestMoveBox(x, y, box, zoom);
+      const hit = hitTestMoveBox(x, y, box, zoom, pivotEditModeRef.current);
       if (hit.kind === "pivot") setHoverCursor("crosshair");
       else if (hit.kind === "resize") setHoverCursor(cursorForResizeHandle(hit.sx, hit.sy, box.rotationRad));
       else if (hit.kind === "rotate") {
@@ -1267,6 +1466,7 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       t === "eraser" ||
       t === "bucket" ||
       t === "eyedropper" ||
+      t === "line" ||
       t === "shape";
     if (e.button === 2 && !usesRightClickAction) return;
 
@@ -1386,9 +1586,49 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
 
     e.currentTarget.setPointerCapture(e.pointerId);
 
+    if (t === "line") {
+      if (session.floating?.lineMeta && e.button === 0) {
+        const hit = hitTestLineHandles(x, y, session.floating.lineMeta, zoom);
+        if (hit) {
+          dragRef.current = {
+            kind: "edit_line",
+            pointerId: e.pointerId,
+            part: hit,
+            startX: x,
+            startY: y,
+            origFloating: { ...session.floating },
+            liveMeta: { ...session.floating.lineMeta },
+            moved: false,
+          };
+          redrawOverlay();
+          return;
+        }
+      }
+      const baseSession = session.floating ? commitFloatingSelection(session, true) : session;
+      if (baseSession !== session) {
+        onUpdateSession(baseSession);
+      }
+      const sx = Math.round(x);
+      const sy = Math.round(y);
+      dragRef.current = {
+        kind: "draw_line",
+        pointerId: e.pointerId,
+        button: e.button,
+        startX: sx,
+        startY: sy,
+        curX: sx,
+        curY: sy,
+        shiftHeld: e.shiftKey,
+        moved: false,
+        baseSession,
+      };
+      redrawOverlay();
+      return;
+    }
+
     if (t === "shape") {
       if (session.floating) {
-        const mode = hitTestMoveBox(x, y, session.floating, zoom);
+        const mode = hitTestMoveBox(x, y, session.floating, zoom, false);
         if (mode.kind !== "rotate") {
           dragRef.current = {
             kind: "transform",
@@ -1511,6 +1751,26 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     }
 
     if (t === "move") {
+      if (session.floating?.lineMeta) {
+        const hit = hitTestLineHandles(x, y, session.floating.lineMeta, zoom);
+        if (hit) {
+          dragRef.current = {
+            kind: "edit_line",
+            pointerId: e.pointerId,
+            part: hit,
+            startX: x,
+            startY: y,
+            origFloating: { ...session.floating },
+            liveMeta: { ...session.floating.lineMeta },
+            moved: false,
+          };
+          redrawOverlay();
+          return;
+        }
+        onUpdateSession(commitFloatingSelection(session, true));
+        redrawOverlay();
+        return;
+      }
       if (!session.floating && !session.selection && !inBounds) {
         return;
       }
@@ -1519,7 +1779,7 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       const liftedSession = session.floating ? session : liftFloatingSelection(session);
       const floating = liftedSession.floating;
       if (!floating) return;
-      const mode = hitTestMoveBox(x, y, floating, zoom);
+      const mode = hitTestMoveBox(x, y, floating, zoom, pivotEditModeRef.current);
       // Defer persisting lift on pure outside clicks until pointer moves or finishes in-bounds
       if (hadFloating || inBounds) {
         if (!session.floating) onUpdateSession(liftedSession);
@@ -1641,6 +1901,62 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       drag.curY = y;
       drag.shiftHeld = e.shiftKey;
       drag.altHeld = e.altKey;
+      updateCursorPreviewAndTelemetry(e.clientX, e.clientY, x, y, e.altKey);
+      redrawOverlay();
+      return;
+    }
+
+    if (drag.kind === "draw_line") {
+      const snapped = snapLineEndpoint(drag.startX, drag.startY, x, y, e.shiftKey);
+      if (Math.hypot(x - drag.startX, y - drag.startY) >= 2) drag.moved = true;
+      drag.curX = snapped.x;
+      drag.curY = snapped.y;
+      drag.shiftHeld = e.shiftKey;
+      updateCursorPreviewAndTelemetry(e.clientX, e.clientY, x, y, e.altKey);
+      redrawOverlay();
+      return;
+    }
+
+    if (drag.kind === "edit_line") {
+      if (Math.hypot(x - drag.startX, y - drag.startY) >= 1) drag.moved = true;
+      const origMeta = drag.origFloating.lineMeta!;
+      let nextMeta: LineToolMeta;
+      if (drag.part === "p1") {
+        const pt = snapLineEndpoint(origMeta.x2, origMeta.y2, x, y, e.shiftKey);
+        nextMeta = { ...origMeta, x1: pt.x, y1: pt.y };
+      } else if (drag.part === "p2") {
+        const pt = snapLineEndpoint(origMeta.x1, origMeta.y1, x, y, e.shiftKey);
+        nextMeta = { ...origMeta, x2: pt.x, y2: pt.y };
+      } else {
+        let dx = Math.round(x - drag.startX);
+        let dy = Math.round(y - drag.startY);
+        if (e.shiftKey) {
+          if (Math.abs(dx) >= Math.abs(dy)) dy = 0;
+          else dx = 0;
+        }
+        nextMeta = {
+          ...origMeta,
+          x1: origMeta.x1 + dx,
+          y1: origMeta.y1 + dy,
+          x2: origMeta.x2 + dx,
+          y2: origMeta.y2 + dy,
+        };
+      }
+      drag.liveMeta = nextMeta;
+      const layer = session.layers.find((l) => l.id === drag.origFloating.layerId);
+      if (layer) {
+        const built = buildLineFloatingBitmap(nextMeta);
+        renderFloatingToCanvas(layer.canvas, {
+          ...drag.origFloating,
+          bitmap: built.bitmap,
+          width: built.width,
+          height: built.height,
+          centerX: built.x + built.width / 2,
+          centerY: built.y + built.height / 2,
+          lineMeta: nextMeta,
+        });
+        onRedrawComposite();
+      }
       updateCursorPreviewAndTelemetry(e.clientX, e.clientY, x, y, e.altKey);
       redrawOverlay();
       return;
@@ -1791,6 +2107,30 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       return;
     }
 
+    if (drag.kind === "draw_line") {
+      if (drag.moved && Math.hypot(drag.curX - drag.startX, drag.curY - drag.startY) >= 2) {
+        const color = drag.button === 2 ? toolSettings.secondaryColor : toolSettings.primaryColor;
+        const mounted = mountLineFloating(drag.baseSession, {
+          x1: drag.startX,
+          y1: drag.startY,
+          x2: drag.curX,
+          y2: drag.curY,
+          color,
+          strokeWidth: toolSettings.lineWidth,
+          opacity: toolSettings.opacity / 100,
+        });
+        onUpdateSession(mounted);
+      }
+      redrawOverlay();
+      return;
+    }
+
+    if (drag.kind === "edit_line") {
+      onUpdateSession(updateFloatingLineMeta(session, drag.liveMeta, drag.origFloating));
+      redrawOverlay();
+      return;
+    }
+
     if (drag.kind === "transform") {
       if (!drag.startInBounds && !drag.moved && (session.selection || session.floating)) {
         onUpdateSession(commitFloatingSelection(session, true));
@@ -1870,6 +2210,7 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
             t === "eraser" ||
             t === "bucket" ||
             t === "eyedropper" ||
+            t === "line" ||
             t === "shape");
         if (usesRightClickTool) {
           e.preventDefault();
@@ -1886,6 +2227,29 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
           e.preventDefault();
           e.stopPropagation();
           commitBSplineDraft();
+          return;
+        }
+        if (
+          toolSettings.tool === "move" &&
+          (session.floating || session.selection) &&
+          !session.floating?.lineMeta &&
+          imageBoxRef.current
+        ) {
+          const box = getVisibleTransformBox();
+          if (!box) return;
+          const pt = toImageCoords(
+            e.clientX,
+            e.clientY,
+            imageBoxRef.current,
+            session.width,
+            session.height,
+          );
+          const hit = hitTestMoveBox(pt.x, pt.y, box, zoom, pivotEditModeRef.current);
+          if (hit.kind !== "rotate") {
+            e.preventDefault();
+            e.stopPropagation();
+            setPivotEditMode((v) => !v);
+          }
         }
       }}
       style={{

@@ -10,11 +10,12 @@ import type {
   FloatingSelectionState,
   FloatingTransformSnapshot,
   LayerMetaSnapshot,
+  LineToolMeta,
   SelectionRect,
   ShapeToolMeta,
   TextToolMeta,
 } from "./types";
-import { buildShapeFloatingBitmap } from "./shapes";
+import { buildLineFloatingBitmap, buildShapeFloatingBitmap } from "./shapes";
 import { buildTextFloatingBitmap } from "./textLayer";
 import { translateSelection } from "./paint";
 
@@ -257,7 +258,7 @@ export function mountFloatingBitmap(
   dx: number,
   dy: number,
   label: string,
-  extras?: { shapeMeta?: ShapeToolMeta; textMeta?: TextToolMeta },
+  extras?: { shapeMeta?: ShapeToolMeta; textMeta?: TextToolMeta; lineMeta?: LineToolMeta },
 ): EditSession {
   const session = srcSession.floating ? commitFloatingSelection(srcSession, true) : srcSession;
   const activeLayer =
@@ -289,6 +290,7 @@ export function mountFloatingBitmap(
     redoTransforms: [],
     shapeMeta: extras?.shapeMeta,
     textMeta: extras?.textMeta,
+    lineMeta: extras?.lineMeta,
   };
   renderFloatingToCanvas(activeLayer.canvas, floating);
 
@@ -316,7 +318,69 @@ function captureFloatingSnapshot(f: FloatingSelectionState): FloatingTransformSn
     rotationRad: f.rotationRad,
     pivotOffsetX: f.pivotOffsetX,
     pivotOffsetY: f.pivotOffsetY,
+    lineMeta: f.lineMeta ? { ...f.lineMeta } : undefined,
   };
+}
+
+function restoreFloatingSnapshot(
+  f: FloatingSelectionState,
+  snap: FloatingTransformSnapshot,
+  undoTransforms: FloatingTransformSnapshot[],
+  redoTransforms: FloatingTransformSnapshot[],
+): FloatingSelectionState {
+  if (snap.lineMeta) {
+    const built = buildLineFloatingBitmap(snap.lineMeta);
+    return {
+      ...f,
+      ...snap,
+      bitmap: built.bitmap,
+      width: built.width,
+      height: built.height,
+      centerX: built.x + built.width / 2,
+      centerY: built.y + built.height / 2,
+      lineMeta: { ...snap.lineMeta },
+      undoTransforms,
+      redoTransforms,
+    };
+  }
+  return {
+    ...f,
+    ...snap,
+    undoTransforms,
+    redoTransforms,
+  };
+}
+
+/** Mounts a live straight line onto the active layer with adjustable endpoints. */
+export function mountLineFloating(session: EditSession, meta: LineToolMeta): EditSession {
+  const built = buildLineFloatingBitmap(meta);
+  return mountFloatingBitmap(session, built.bitmap, built.x, built.y, "Draw Line", {
+    lineMeta: { ...meta },
+  });
+}
+
+/** Updates a live straight line's endpoints or stroke, optionally recording an undo step. */
+export function updateFloatingLineMeta(
+  session: EditSession,
+  nextMeta: LineToolMeta,
+  origFloatingForUndo?: FloatingSelectionState,
+): EditSession {
+  const f = origFloatingForUndo ?? session.floating;
+  if (!f) return session;
+  const built = buildLineFloatingBitmap(nextMeta);
+  const updated: FloatingSelectionState = {
+    ...f,
+    bitmap: built.bitmap,
+    width: built.width,
+    height: built.height,
+    centerX: built.x + built.width / 2,
+    centerY: built.y + built.height / 2,
+    lineMeta: { ...nextMeta },
+  };
+  if (origFloatingForUndo) {
+    return stepFloatingTransform(session, origFloatingForUndo, updated);
+  }
+  return applyUpdatedFloating(session, updated);
 }
 
 /** Records a completed floating move/resize/rotate gesture so Ctrl+Z undoes step by step. */
@@ -325,7 +389,17 @@ export function stepFloatingTransform(
   origFloating: FloatingSelectionState,
   nextFloating: FloatingSelectionState,
 ): EditSession {
+  const lineChanged =
+    Boolean(origFloating.lineMeta && nextFloating.lineMeta) &&
+    (origFloating.lineMeta!.x1 !== nextFloating.lineMeta!.x1 ||
+      origFloating.lineMeta!.y1 !== nextFloating.lineMeta!.y1 ||
+      origFloating.lineMeta!.x2 !== nextFloating.lineMeta!.x2 ||
+      origFloating.lineMeta!.y2 !== nextFloating.lineMeta!.y2 ||
+      origFloating.lineMeta!.strokeWidth !== nextFloating.lineMeta!.strokeWidth ||
+      origFloating.lineMeta!.color !== nextFloating.lineMeta!.color);
+
   const changed =
+    lineChanged ||
     Math.abs(origFloating.centerX - nextFloating.centerX) > 0.01 ||
     Math.abs(origFloating.centerY - nextFloating.centerY) > 0.01 ||
     Math.abs(origFloating.width - nextFloating.width) > 0.01 ||
@@ -363,6 +437,19 @@ export function nudgeSelectionOrFloating(
   if (dx === 0 && dy === 0) return session;
   if (session.floating) {
     const f = session.floating;
+    if (f.lineMeta) {
+      return updateFloatingLineMeta(
+        session,
+        {
+          ...f.lineMeta,
+          x1: f.lineMeta.x1 + dx,
+          y1: f.lineMeta.y1 + dy,
+          x2: f.lineMeta.x2 + dx,
+          y2: f.lineMeta.y2 + dy,
+        },
+        f,
+      );
+    }
     return stepFloatingTransform(session, f, {
       ...f,
       centerX: f.centerX + dx,
@@ -457,6 +544,16 @@ export function syncFloatingFromToolSettings(
       opacity: settings.opacity / 100,
     };
     return updateFloatingTextMeta(session, nextTextMeta);
+  }
+
+  if (f.lineMeta) {
+    const nextLineMeta: LineToolMeta = {
+      ...f.lineMeta,
+      color: settings.primaryColor,
+      strokeWidth: settings.lineWidth,
+      opacity: settings.opacity / 100,
+    };
+    return updateFloatingLineMeta(session, nextLineMeta);
   }
 
   return session;
@@ -1103,12 +1200,10 @@ export function applyEditUndo(session: EditSession): EditSession {
     if (undoStack.length > 0) {
       const prevSnap = undoStack[undoStack.length - 1];
       const nextRedo = [...(f.redoTransforms ?? []), captureFloatingSnapshot(f)];
-      return applyUpdatedFloating(session, {
-        ...f,
-        ...prevSnap,
-        undoTransforms: undoStack.slice(0, -1),
-        redoTransforms: nextRedo,
-      });
+      return applyUpdatedFloating(
+        session,
+        restoreFloatingSnapshot(f, prevSnap, undoStack.slice(0, -1), nextRedo),
+      );
     }
     return cancelFloatingSelection(session);
   }
@@ -1156,12 +1251,10 @@ export function applyEditRedo(session: EditSession): EditSession {
     if (redoStack.length > 0) {
       const nextSnap = redoStack[redoStack.length - 1];
       const nextUndo = [...(f.undoTransforms ?? []), captureFloatingSnapshot(f)];
-      return applyUpdatedFloating(session, {
-        ...f,
-        ...nextSnap,
-        undoTransforms: nextUndo,
-        redoTransforms: redoStack.slice(0, -1),
-      });
+      return applyUpdatedFloating(
+        session,
+        restoreFloatingSnapshot(f, nextSnap, nextUndo, redoStack.slice(0, -1)),
+      );
     }
   }
   if (session.redoStack.length === 0) return session;

@@ -147,6 +147,7 @@ const DEFAULT_EDIT_TOOL_SETTINGS: EditToolSettings = {
   tolerance: 28,
   antialiased: true,
   selectionFeather: 0,
+  lineWidth: 4,
   shapeTemplate: "rect",
   shapeMode: "both",
   shapeStrokeWidth: 4,
@@ -170,6 +171,7 @@ const EDIT_TOOL_SHORTCUTS: Record<string, EditToolId> = {
   n: "eraser",
   g: "bucket",
   i: "eyedropper",
+  d: "line",
   o: "shape",
   t: "text",
 };
@@ -1785,6 +1787,7 @@ export default function App() {
 
   const canKeepFloatingForTool = (floating: FloatingSelectionState, tool: EditToolId): boolean =>
     tool === "move" ||
+    (tool === "line" && Boolean(floating.lineMeta)) ||
     (tool === "shape" && Boolean(floating.shapeMeta)) ||
     (tool === "text" && Boolean(floating.textMeta));
 
@@ -1796,7 +1799,10 @@ export default function App() {
         if (!canKeepFloatingForTool(floating, next.tool)) {
           return { ...p, editSession: commitFloatingSelection(p.editSession, false) };
         }
-        if (idx === activePaneIndex && (floating.shapeMeta || floating.textMeta)) {
+        if (
+          idx === activePaneIndex &&
+          (floating.shapeMeta || floating.textMeta || floating.lineMeta)
+        ) {
           return { ...p, editSession: syncFloatingFromToolSettings(p.editSession, next) };
         }
         return p;
@@ -1811,6 +1817,29 @@ export default function App() {
       }
     }
   };
+
+  // Mouse Button 4 -> Rectangle Select, Mouse Button 5 -> Move Layer / Selection (also prevent browser Back/Forward)
+  useEffect(() => {
+    const onMouseShortcut = (e: MouseEvent) => {
+      if (e.button !== 3 && e.button !== 4) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.type !== "mousedown" || !studioOpen) return;
+      if (e.button === 3) {
+        handleEditToolChange({ ...editToolSettings, tool: "select_rect" });
+      } else {
+        handleEditToolChange({ ...editToolSettings, tool: "move" });
+      }
+    };
+    window.addEventListener("mousedown", onMouseShortcut, true);
+    window.addEventListener("mouseup", onMouseShortcut, true);
+    window.addEventListener("auxclick", onMouseShortcut, true);
+    return () => {
+      window.removeEventListener("mousedown", onMouseShortcut, true);
+      window.removeEventListener("mouseup", onMouseShortcut, true);
+      window.removeEventListener("auxclick", onMouseShortcut, true);
+    };
+  }, [studioOpen, editToolSettings]);
 
   const handlePickColor = (hex: string, target: "primary" | "secondary") => {
     setEditToolSettings((prev) =>

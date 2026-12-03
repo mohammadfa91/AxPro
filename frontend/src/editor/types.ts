@@ -18,6 +18,7 @@ export type EditToolId =
   | "select_lasso"
   | "select_bspline"
   | "wand"
+  | "line"
   | "shape"
   | "text"
   | "hand";
@@ -73,6 +74,16 @@ export interface ShapeToolMeta {
   opacity: number; // 0..1
 }
 
+export interface LineToolMeta {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  color: string;
+  strokeWidth: number;
+  opacity: number; // 0..1
+}
+
 export interface EditToolSettings {
   tool: EditToolId;
   primaryColor: string;
@@ -83,6 +94,7 @@ export interface EditToolSettings {
   tolerance: number; // 0..255 for bucket & magic wand
   antialiased: boolean;
   selectionFeather: number; // 0..25 px soft edge feather
+  lineWidth: number; // 1..64 px straight line thickness
   shapeTemplate: ShapeTemplateId;
   shapeMode: ShapeDrawMode;
   shapeStrokeWidth: number; // 1..64 px
@@ -128,6 +140,7 @@ export interface FloatingTransformSnapshot {
   rotationRad: number;
   pivotOffsetX: number;
   pivotOffsetY: number;
+  lineMeta?: LineToolMeta;
 }
 
 export interface FloatingSelectionState {
@@ -158,6 +171,8 @@ export interface FloatingSelectionState {
   shapeMeta?: ShapeToolMeta;
   /** Present when floating transform represents live editable text on the active layer */
   textMeta?: TextToolMeta;
+  /** Present when floating transform represents an editable straight line */
+  lineMeta?: LineToolMeta;
 }
 
 export interface EditLayer {
