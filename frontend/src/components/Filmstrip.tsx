@@ -9,6 +9,7 @@ interface FilmstripProps {
   showPaneBadge?: boolean;
   engine: EngineStatus;
   onSelect: (entry: ImageEntry) => void;
+  onMiddleClick?: (entry: ImageEntry) => void;
 }
 
 export function Filmstrip({
@@ -18,6 +19,7 @@ export function Filmstrip({
   showPaneBadge = false,
   engine,
   onSelect,
+  onMiddleClick,
 }: FilmstripProps) {
   const activeBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -59,6 +61,17 @@ export function Filmstrip({
             key={item.path}
             ref={isActive ? activeBtnRef : undefined}
             onClick={() => onSelect(item)}
+            onMouseDown={(e) => {
+              if (e.button === 1) {
+                e.preventDefault();
+                onMiddleClick?.(item);
+              }
+            }}
+            onAuxClick={(e) => {
+              if (e.button === 1) {
+                e.preventDefault();
+              }
+            }}
             title={item.name}
             className={`group relative shrink-0 w-16 h-16 rounded-lg overflow-hidden border transition-all cursor-pointer bg-neutral-950 ${
               isActive

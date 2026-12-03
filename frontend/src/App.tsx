@@ -28,7 +28,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AIDownloadInfo,
   AIStatusResponse,
@@ -77,12 +77,14 @@ import { DiagnosticsModal } from "./components/DiagnosticsModal";
 import { EditStatusBar } from "./components/EditStatusBar";
 import { EditToolDock } from "./components/EditToolDock";
 import { EditToolOptionsBar } from "./components/EditToolOptionsBar";
+import { DropActionModal } from "./components/DropActionModal";
 import { Filmstrip } from "./components/Filmstrip";
 import { ItemInspectorModal } from "./components/ItemInspectorModal";
 import type { MaskCanvasHandle } from "./components/MaskCanvasLayer";
 import { NewImageModal, type NewCanvasFill } from "./components/NewImageModal";
 import { SaveAsModal } from "./components/SaveAsModal";
 import { StudioPanel } from "./components/StudioPanel";
+import { TabBar, type TabBarItem } from "./components/TabBar";
 import { TitleBar } from "./components/TitleBar";
 import { TopToolbar } from "./components/TopToolbar";
 import { UnsavedChangesModal } from "./components/UnsavedChangesModal";
@@ -90,6 +92,7 @@ import { UpdateModal } from "./components/UpdateModal";
 import type { CropSelection, ViewportTransform } from "./components/ViewerPane";
 import { ViewerPane } from "./components/ViewerPane";
 import {
+  addImageLayerFromSrc,
   applyEditRedo,
   applyEditUndo,
   buildCompositedEntry,
@@ -195,6 +198,30 @@ function makeEmptyPane(): PaneState {
 
 const EMPTY_PANES = (): PaneState[] => Array.from({ length: 6 }, makeEmptyPane);
 
+interface WorkspaceTab {
+  id: string;
+  panes: PaneState[];
+  activePaneIndex: number;
+  layout: LayoutMode;
+  studioOpen: boolean;
+  syncPanZoom: boolean;
+  curtainMode: boolean;
+}
+
+let nextTabSeq = 1;
+function createWorkspaceTab(overrides?: Partial<Omit<WorkspaceTab, "id">>): WorkspaceTab {
+  return {
+    id: `tab-${nextTabSeq++}`,
+    panes: EMPTY_PANES(),
+    activePaneIndex: 0,
+    layout: "1",
+    studioOpen: false,
+    syncPanZoom: true,
+    curtainMode: false,
+    ...overrides,
+  };
+}
+
 const PANE_LABELS = ["A", "B", "C", "D", "E", "F"];
 
 const BACKDROP_ORDER: BackdropMode[] = [
@@ -249,11 +276,387 @@ function paneIndexAtPosition(pos: { x: number; y: number }): number | null {
 }
 
 export default function App() {
-  const [panes, setPanes] = useState<PaneState[]>(EMPTY_PANES);
-  const [activePaneIndex, setActivePaneIndex] = useState(0);
-  const [layout, setLayout] = useState<LayoutMode>("1");
-  const [syncPanZoom, setSyncPanZoom] = useState(true);
-  const [curtainMode, setCurtainMode] = useState(false);
+  const [tabsState, setTabsState] = useState<{ tabs: WorkspaceTab[]; activeTabId: string }>(() => {
+    const first = createWorkspaceTab();
+    return { tabs: [first], activeTabId: first.id };
+  });
+  const tabs = tabsState.tabs;
+  const activeTab = useMemo(
+    () => tabs.find((t) => t.id === tabsState.activeTabId) ?? tabs[0],
+    [tabs, tabsState.activeTabId],
+  );
+  const activeTabId = activeTab.id;
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const activeTabIdRef = useRef(activeTabId);
+  activeTabIdRef.current = activeTabId;
+
+  const updateTabById = useCallback(
+    (tabId: string, updater: (tab: WorkspaceTab) => WorkspaceTab) => {
+      setTabsState((prev) => ({
+        ...prev,
+        tabs: prev.tabs.map((t) => (t.id === tabId ? updater(t) : t)),
+      }));
+    },
+    [],
+  );
+
+  const updateActiveTab = useCallback(
+    (updater: (tab: WorkspaceTab) => WorkspaceTab) => {
+      setTabsState((prev) => ({
+        ...prev,
+        tabs: prev.tabs.map((t) => (t.id === prev.activeTabId ? updater(t) : t)),
+      }));
+    },
+    [],
+  );
+
+  const panes = activeTab.panes;
+  const activePaneIndex = activeTab.activePaneIndex;
+  const layout = activeTab.layout;
+  const studioOpen = activeTab.studioOpen;
+  const syncPanZoom = activeTab.syncPanZoom;
+  const curtainMode = activeTab.curtainMode;
+
+  const setPanes = useCallback(
+    (action: SetStateAction<PaneState[]>) => {
+      updateActiveTab((tab) => ({
+        ...tab,
+        panes: typeof action === "function" ? action(tab.panes) : action,
+      }));
+    },
+    [updateActiveTab],
+  );
+  const setActivePaneIndex = useCallback(
+    (action: SetStateAction<number>) => {
+      updateActiveTab((tab) => ({
+        ...tab,
+        activePaneIndex: typeof action === "function" ? action(tab.activePaneIndex) : action,
+      }));
+    },
+    [updateActiveTab],
+  );
+  const setLayout = useCallback(
+    (action: SetStateAction<LayoutMode>) => {
+      updateActiveTab((tab) => ({
+        ...tab,
+        layout: typeof action === "function" ? action(tab.layout) : action,
+      }));
+    },
+    [updateActiveTab],
+  );
+  const setStudioOpen = useCallback(
+    (action: SetStateAction<boolean>) => {
+      updateActiveTab((tab) => ({
+        ...tab,
+        studioOpen: typeof action === "function" ? action(tab.studioOpen) : action,
+      }));
+    },
+    [updateActiveTab],
+  );
+  const setSyncPanZoom = useCallback(
+    (action: SetStateAction<boolean>) => {
+      updateActiveTab((tab) => ({
+        ...tab,
+        syncPanZoom: typeof action === "function" ? action(tab.syncPanZoom) : action,
+      }));
+    },
+    [updateActiveTab],
+  );
+  const setCurtainMode = useCallback(
+    (action: SetStateAction<boolean>) => {
+      updateActiveTab((tab) => ({
+        ...tab,
+        curtainMode: typeof action === "function" ? action(tab.curtainMode) : action,
+      }));
+    },
+    [updateActiveTab],
+  );
+
+  const switchToTab = useCallback((tabId: string) => {
+    setCropActive(false);
+    setCropRect(null);
+    setMaskEditor((m) => (m.active ? { ...m, active: false } : m));
+    setTabsState((prev) => {
+      if (prev.activeTabId === tabId || !prev.tabs.some((t) => t.id === tabId)) {
+        return prev;
+      }
+      return { ...prev, activeTabId: tabId };
+    });
+  }, []);
+
+  const handleNewTab = useCallback(() => {
+    const fresh = createWorkspaceTab();
+    setCropActive(false);
+    setCropRect(null);
+    setMaskEditor((m) => (m.active ? { ...m, active: false } : m));
+    setTabsState((prev) => ({
+      tabs: [...prev.tabs, fresh],
+      activeTabId: fresh.id,
+    }));
+  }, []);
+
+  const openEntryInNewTab = useCallback(
+    (entry: ImageEntry, files?: ImageEntry[]) => {
+      const initialPane: PaneState = {
+        ...makeEmptyPane(),
+        entry,
+        files: files && files.length > 0 ? files : [entry],
+        history: [entry],
+        historyIndex: 0,
+      };
+      const nextPanes = EMPTY_PANES();
+      nextPanes[0] = initialPane;
+      const fresh = createWorkspaceTab({ panes: nextPanes, activePaneIndex: 0, layout: "1" });
+      setCropActive(false);
+      setCropRect(null);
+      setMaskEditor((m) => (m.active ? { ...m, active: false } : m));
+      setTabsState((prev) => ({
+        tabs: [...prev.tabs, fresh],
+        activeTabId: fresh.id,
+      }));
+
+      if (!files && !entry.objectUrl) {
+        void openPath(entry.path)
+          .then((listing) => {
+            updateTabById(fresh.id, (tab) => ({
+              ...tab,
+              panes: tab.panes.map((p, idx) =>
+                idx === 0 && p.entry?.path === entry.path ? { ...p, files: listing.files } : p,
+              ),
+            }));
+          })
+          .catch(() => {});
+      }
+    },
+    [updateTabById],
+  );
+
+  const openEntriesInNewTab = useCallback(
+    (entries: ImageEntry[]) => {
+      if (entries.length === 0) return;
+      if (entries.length === 1) {
+        openEntryInNewTab(entries[0]);
+        return;
+      }
+      const capped = entries.slice(0, 6);
+      const nextPanes = EMPTY_PANES();
+      capped.forEach((entry, idx) => {
+        nextPanes[idx] = {
+          ...makeEmptyPane(),
+          entry,
+          files: [entry],
+          history: [entry],
+          historyIndex: 0,
+        };
+      });
+      const nextLayout: LayoutMode =
+        capped.length === 2 ? "2h" : capped.length <= 4 ? "4" : "6";
+      const fresh = createWorkspaceTab({
+        panes: nextPanes,
+        activePaneIndex: 0,
+        layout: nextLayout,
+      });
+      setCropActive(false);
+      setCropRect(null);
+      setMaskEditor((m) => (m.active ? { ...m, active: false } : m));
+      setTabsState((prev) => ({
+        tabs: [...prev.tabs, fresh],
+        activeTabId: fresh.id,
+      }));
+      capped.forEach((item, idx) => {
+        if (item.objectUrl) return;
+        void openPath(item.path)
+          .then((listing) => {
+            updateTabById(fresh.id, (tab) => ({
+              ...tab,
+              panes: tab.panes.map((p, pIdx) =>
+                pIdx === idx && p.entry?.path === item.path ? { ...p, files: listing.files } : p,
+              ),
+            }));
+          })
+          .catch(() => {});
+      });
+    },
+    [openEntryInNewTab, updateTabById],
+  );
+
+  const movePaneToNewTab = useCallback(
+    (paneIdx: number) => {
+      const sourceTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+      if (!sourceTab) return;
+      const moved = sourceTab.panes[paneIdx];
+      if (!moved?.entry) return;
+
+      const newTabPanes = EMPTY_PANES();
+      newTabPanes[0] = { ...moved };
+      const fresh = createWorkspaceTab({
+        panes: newTabPanes,
+        activePaneIndex: 0,
+        layout: "1",
+        studioOpen: sourceTab.studioOpen || Boolean(moved.editSession?.dirty),
+      });
+
+      setCropActive(false);
+      setCropRect(null);
+      setMaskEditor((m) => (m.active ? { ...m, active: false } : m));
+      setTabsState((prev) => {
+        const nextTabs = prev.tabs.map((tab) => {
+          if (tab.id !== sourceTab.id) return tab;
+          const updatedPanes = tab.panes.map((p, i) => (i === paneIdx ? makeEmptyPane() : p));
+          let nextLayout = tab.layout;
+          let nextActiveIdx = tab.activePaneIndex;
+          if ((tab.layout === "2h" || tab.layout === "2v") && paneIdx < 2) {
+            const otherIdx = paneIdx === 0 ? 1 : 0;
+            const survivor = updatedPanes[otherIdx];
+            if (survivor?.entry) {
+              updatedPanes[0] = survivor;
+              updatedPanes[1] = makeEmptyPane();
+              nextLayout = "1";
+              nextActiveIdx = 0;
+            }
+          } else if (nextActiveIdx === paneIdx) {
+            const firstOccupied = updatedPanes.findIndex((p) => p.entry !== null);
+            nextActiveIdx = firstOccupied >= 0 ? firstOccupied : 0;
+          }
+          return {
+            ...tab,
+            panes: updatedPanes,
+            layout: nextLayout,
+            activePaneIndex: nextActiveIdx,
+          };
+        });
+        return {
+          tabs: [...nextTabs, fresh],
+          activeTabId: fresh.id,
+        };
+      });
+    },
+    [],
+  );
+
+  const closeTabsImmediate = useCallback((tabIds: string[]) => {
+    if (tabIds.length === 0) return;
+    const removeSet = new Set(tabIds);
+    setCropActive(false);
+    setCropRect(null);
+    setMaskEditor((m) => (m.active ? { ...m, active: false } : m));
+    setTabsState((prev) => {
+      const removedTabs = prev.tabs.filter((t) => removeSet.has(t.id));
+      for (const rt of removedTabs) {
+        for (const p of rt.panes) {
+          revokeEntryUrls(p.history);
+        }
+      }
+      const remaining = prev.tabs.filter((t) => !removeSet.has(t.id));
+      if (remaining.length === 0) {
+        const replacement = createWorkspaceTab();
+        return { tabs: [replacement], activeTabId: replacement.id };
+      }
+      if (!removeSet.has(prev.activeTabId)) {
+        return { ...prev, tabs: remaining };
+      }
+      const oldIdx = prev.tabs.findIndex((t) => t.id === prev.activeTabId);
+      let nextActive = remaining[Math.min(oldIdx, remaining.length - 1)] ?? remaining[0];
+      for (let i = oldIdx - 1; i >= 0; i--) {
+        if (!removeSet.has(prev.tabs[i].id)) {
+          nextActive = prev.tabs[i];
+          break;
+        }
+      }
+      return { tabs: remaining, activeTabId: nextActive.id };
+    });
+  }, []);
+
+  const findDirtyTabTargets = useCallback((targetTabs: WorkspaceTab[]): DirtyTarget[] => {
+    const dirty: DirtyTarget[] = [];
+    for (const tab of targetTabs) {
+      tab.panes.forEach((p, paneIndex) => {
+        if (isPaneDirty(p)) {
+          dirty.push({ tabId: tab.id, paneIndex });
+        }
+      });
+    }
+    return dirty;
+  }, []);
+
+  const requestCloseTabs = useCallback(
+    (tabIds: string[]) => {
+      const idSet = new Set(tabIds);
+      const targets = tabsRef.current.filter((t) => idSet.has(t.id));
+      if (targets.length === 0) return;
+      const dirtyTargets = findDirtyTabTargets(targets);
+      if (dirtyTargets.length > 0) {
+        switchToTab(dirtyTargets[0].tabId);
+        updateTabById(dirtyTargets[0].tabId, (tab) => ({
+          ...tab,
+          activePaneIndex: dirtyTargets[0].paneIndex,
+        }));
+        setPendingUnsaved({ kind: "close_tabs", tabIds, dirtyTargets });
+        return;
+      }
+      closeTabsImmediate(tabIds);
+    },
+    [closeTabsImmediate, findDirtyTabTargets, switchToTab, updateTabById],
+  );
+
+  const requestCloseTab = useCallback(
+    (tabId: string) => requestCloseTabs([tabId]),
+    [requestCloseTabs],
+  );
+
+  const requestCloseOtherTabs = useCallback(
+    (keepTabId: string) => {
+      const otherIds = tabsRef.current.filter((t) => t.id !== keepTabId).map((t) => t.id);
+      requestCloseTabs(otherIds);
+    },
+    [requestCloseTabs],
+  );
+
+  const requestCloseTabsToRight = useCallback(
+    (tabId: string) => {
+      const idx = tabsRef.current.findIndex((t) => t.id === tabId);
+      if (idx < 0) return;
+      const rightIds = tabsRef.current.slice(idx + 1).map((t) => t.id);
+      requestCloseTabs(rightIds);
+    },
+    [requestCloseTabs],
+  );
+
+  const handleReorderTabs = useCallback((fromId: string, toId: string) => {
+    if (fromId === toId) return;
+    setTabsState((prev) => {
+      const fromIdx = prev.tabs.findIndex((t) => t.id === fromId);
+      const toIdx = prev.tabs.findIndex((t) => t.id === toId);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
+      const next = [...prev.tabs];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return { ...prev, tabs: next };
+    });
+  }, []);
+
+  const tabBarItems: TabBarItem[] = useMemo(
+    () =>
+      tabs.map((tab) => {
+        const occupied = tab.panes.filter((p) => p.entry !== null);
+        const primaryPane =
+          tab.panes[tab.activePaneIndex]?.entry !== null
+            ? tab.panes[tab.activePaneIndex]
+            : occupied[0];
+        const title = primaryPane?.entry?.name ?? "Empty Tab";
+        const subtitle = primaryPane?.entry?.originPath ?? primaryPane?.entry?.path;
+        return {
+          id: tab.id,
+          title,
+          subtitle,
+          dirty: tab.panes.some(isPaneDirty),
+          isEditMode: tab.studioOpen,
+          paneCount: occupied.length,
+        };
+      }),
+    [tabs],
+  );
 
   const [engine, setEngine] = useState<EngineStatus>({
     ready: false,
@@ -274,9 +677,11 @@ export default function App() {
   const [imageInfo, setImageInfo] = useState<ImageInfo | null>(null);
   const [backdrop, setBackdrop] = useState<BackdropMode>("checker-dark");
   const [newModalOpen, setNewModalOpen] = useState(false);
+  type DirtyTarget = { tabId: string; paneIndex: number };
   type PendingUnsavedAction =
     | { kind: "pane"; paneIndex: number }
-    | { kind: "app"; dirtyIndices: number[] }
+    | { kind: "app"; dirtyTargets: DirtyTarget[] }
+    | { kind: "close_tabs"; tabIds: string[]; dirtyTargets: DirtyTarget[] }
     | { kind: "new_image"; paneIndex: number }
     | { kind: "open_files"; paneIndex: number }
     | { kind: "open_folder"; paneIndex: number }
@@ -285,7 +690,6 @@ export default function App() {
   const [pendingUnsaved, setPendingUnsaved] = useState<PendingUnsavedAction | null>(null);
   const continueAfterSaveRef = useRef<PendingUnsavedAction | null>(null);
   const allowCloseOnceRef = useRef(false);
-  const [studioOpen, setStudioOpen] = useState(false);
   const [studioBusy, setStudioBusy] = useState(false);
   const [editToolSettings, setEditToolSettings] = useState<EditToolSettings>(
     DEFAULT_EDIT_TOOL_SETTINGS,
@@ -302,6 +706,11 @@ export default function App() {
   const [canUndoMaskStroke, setCanUndoMaskStroke] = useState(false);
   const maskCanvasRef = useRef<MaskCanvasHandle | null>(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [pendingDrop, setPendingDrop] = useState<{
+    targetPaneIndex: number;
+    paths: string[];
+    entries: ImageEntry[];
+  } | null>(null);
   const [copySuccess, setCopySuccess] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const lastCopiedRegionRef = useRef<{
@@ -623,13 +1032,15 @@ export default function App() {
       if (isTauriRuntime()) {
         unlistenClose = await getCurrentWindow().onCloseRequested((event) => {
           if (allowCloseOnceRef.current) return;
-          const dirtyIndices = panesRef.current
-            .map((p, i) => (isPaneDirty(p) ? i : -1))
-            .filter((i) => i >= 0);
-          if (dirtyIndices.length > 0) {
+          const dirtyTargets = findDirtyTabTargets(tabsRef.current);
+          if (dirtyTargets.length > 0) {
             event.preventDefault();
-            setActivePaneIndex(dirtyIndices[0]);
-            setPendingUnsaved({ kind: "app", dirtyIndices });
+            switchToTab(dirtyTargets[0].tabId);
+            updateTabById(dirtyTargets[0].tabId, (tab) => ({
+              ...tab,
+              activePaneIndex: dirtyTargets[0].paneIndex,
+            }));
+            setPendingUnsaved({ kind: "app", dirtyTargets });
           }
         });
         unlistenEngine = await listen<EngineStatus>("axpro://engine-status", (event) => {
@@ -653,16 +1064,19 @@ export default function App() {
             }
             const dropped = event.payload.paths ?? [];
             if (dropped.length === 0) return;
-            if (isPaneDirty(panesRef.current[targetIdx])) {
-              setPendingUnsaved({ kind: "drop_paths", paneIndex: targetIdx, paths: dropped });
+            const entries = await inspectDroppedPaths(dropped);
+            const targetPane = panesRef.current[targetIdx];
+            if (targetPane?.entry) {
+              setPendingDrop({
+                targetPaneIndex: targetIdx,
+                paths: dropped,
+                entries,
+              });
               return;
             }
-            if (dropped.length > 1) {
-              const entries = await inspectDroppedPaths(dropped);
-              if (entries.length > 1) {
-                populateMultipleEntries(entries);
-                return;
-              }
+            if (entries.length > 1) {
+              populateMultipleEntries(entries);
+              return;
             }
             const first = dropped[0];
             if (first) {
@@ -678,13 +1092,13 @@ export default function App() {
       unlistenDrop?.();
       unlistenClose?.();
     };
-  }, [populateMultipleEntries, setPaneEntry]);
+  }, [findDirtyTabTargets, populateMultipleEntries, setPaneEntry, switchToTab, updateTabById]);
 
   // Browser-mode beforeunload guard when unsaved edits exist
   useEffect(() => {
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       if (allowCloseOnceRef.current) return;
-      if (panesRef.current.some(isPaneDirty)) {
+      if (tabsRef.current.some((t) => t.panes.some(isPaneDirty))) {
         e.preventDefault();
         e.returnValue = "";
       }
@@ -1006,40 +1420,27 @@ export default function App() {
   );
 
   const runPendingUnsavedAction = useCallback(
-    async (pendingClose: {
-      kind: string;
-      paneIndex?: number;
-      dirtyIndices?: number[];
-      entry?: ImageEntry;
-      files?: ImageEntry[];
-      paths?: string[];
-    }) => {
+    async (pendingClose: PendingUnsavedAction) => {
       switch (pendingClose.kind) {
         case "pane":
-          if (typeof pendingClose.paneIndex === "number") {
-            setPaneEntry(pendingClose.paneIndex, null);
-          }
+          setPaneEntry(pendingClose.paneIndex, null);
           break;
         case "new_image":
-          if (typeof pendingClose.paneIndex === "number") {
-            setActivePaneIndex(pendingClose.paneIndex);
-          }
+          setActivePaneIndex(pendingClose.paneIndex);
           setNewModalOpen(true);
           break;
         case "open_files":
-          await openFilesImmediate(pendingClose.paneIndex ?? activePaneIndex);
+          await openFilesImmediate(pendingClose.paneIndex);
           break;
         case "open_folder":
-          await openFolderImmediate(pendingClose.paneIndex ?? activePaneIndex);
+          await openFolderImmediate(pendingClose.paneIndex);
           break;
         case "select_entry":
-          if (typeof pendingClose.paneIndex === "number" && pendingClose.entry) {
-            setPaneEntry(pendingClose.paneIndex, pendingClose.entry, pendingClose.files);
-          }
+          setPaneEntry(pendingClose.paneIndex, pendingClose.entry, pendingClose.files);
           break;
         case "drop_paths": {
-          const paths = pendingClose.paths ?? [];
-          const targetIdx = pendingClose.paneIndex ?? activePaneIndex;
+          const paths = pendingClose.paths;
+          const targetIdx = pendingClose.paneIndex;
           if (paths.length > 1) {
             const entries = await inspectDroppedPaths(paths);
             if (entries.length > 1) {
@@ -1052,6 +1453,9 @@ export default function App() {
           }
           break;
         }
+        case "close_tabs":
+          closeTabsImmediate(pendingClose.tabIds);
+          break;
         case "app":
           allowCloseOnceRef.current = true;
           void getCurrentWindow().close();
@@ -1059,35 +1463,47 @@ export default function App() {
       }
     },
     [
-      activePaneIndex,
+      closeTabsImmediate,
       openFilesImmediate,
       openFolderImmediate,
       populateMultipleEntries,
+      setActivePaneIndex,
       setPaneEntry,
     ],
   );
 
   const finalizePendingCloseAfterSave = useCallback(
-    (savedPaneIdx: number) => {
+    (savedPaneIdx: number, savedTabId = activeTabIdRef.current) => {
       const pendingClose = continueAfterSaveRef.current;
       continueAfterSaveRef.current = null;
       if (!pendingClose) return true;
-      if (pendingClose.kind === "app") {
-        const remaining = pendingClose.dirtyIndices.filter((i) => i !== savedPaneIdx);
+      if (pendingClose.kind === "app" || pendingClose.kind === "close_tabs") {
+        const remaining = pendingClose.dirtyTargets.filter(
+          (t) => !(t.tabId === savedTabId && t.paneIndex === savedPaneIdx),
+        );
         if (remaining.length > 0) {
-          setActivePaneIndex(remaining[0]);
-          setPendingUnsaved({ kind: "app", dirtyIndices: remaining });
+          switchToTab(remaining[0].tabId);
+          updateTabById(remaining[0].tabId, (tab) => ({
+            ...tab,
+            activePaneIndex: remaining[0].paneIndex,
+          }));
+          setPendingUnsaved(
+            pendingClose.kind === "app"
+              ? { kind: "app", dirtyTargets: remaining }
+              : { kind: "close_tabs", tabIds: pendingClose.tabIds, dirtyTargets: remaining },
+          );
           return true;
         }
       }
       void runPendingUnsavedAction(pendingClose);
       return true;
     },
-    [runPendingUnsavedAction],
+    [runPendingUnsavedAction, switchToTab, updateTabById],
   );
 
   const handleSavePane = useCallback(
     async (paneIdx: number) => {
+      const targetTabId = activeTabIdRef.current;
       const pane = panes[paneIdx];
       if (!pane?.entry) return;
       const effectiveEntry =
@@ -1125,8 +1541,9 @@ export default function App() {
           matte_color: "#ffffff",
           strip_metadata: false,
         });
-        setPanes((prev) =>
-          prev.map((p, i) =>
+        updateTabById(targetTabId, (tab) => ({
+          ...tab,
+          panes: tab.panes.map((p, i) =>
             i === paneIdx
               ? {
                   ...p,
@@ -1144,17 +1561,17 @@ export default function App() {
                 }
               : p,
           ),
-        );
+        }));
         setSaveSuccess(true);
         setTimeout(() => setSaveSuccess(false), 1400);
-        finalizePendingCloseAfterSave(paneIdx);
+        finalizePendingCloseAfterSave(paneIdx, targetTabId);
       } catch {
         setActivePaneIndex(paneIdx);
         setSaveSuggestSame(true);
         setSaveModalOpen(true);
       }
     },
-    [engine, exportFormats, finalizePendingCloseAfterSave, panes],
+    [engine, exportFormats, finalizePendingCloseAfterSave, panes, setActivePaneIndex, updateTabById],
   );
 
   const handleCopyImage = useCallback(
@@ -1512,6 +1929,37 @@ export default function App() {
         e.preventDefault();
         if (activeEntry) {
           void handleSavePane(activePaneIndex);
+        }
+        return;
+      }
+      if (
+        e.ctrlKey &&
+        !e.shiftKey &&
+        !e.altKey &&
+        (e.key.toLowerCase() === "t" || e.code === "KeyT")
+      ) {
+        e.preventDefault();
+        handleNewTab();
+        return;
+      }
+      if (
+        e.ctrlKey &&
+        !e.shiftKey &&
+        !e.altKey &&
+        (e.key.toLowerCase() === "w" || e.code === "KeyW")
+      ) {
+        e.preventDefault();
+        requestCloseTab(activeTabIdRef.current);
+        return;
+      }
+      if (e.ctrlKey && !e.altKey && e.key === "Tab") {
+        e.preventDefault();
+        const curTabs = tabsRef.current;
+        if (curTabs.length > 1) {
+          const curIdx = curTabs.findIndex((t) => t.id === activeTabIdRef.current);
+          const delta = e.shiftKey ? -1 : 1;
+          const nextTab = curTabs[(curIdx + delta + curTabs.length) % curTabs.length];
+          if (nextTab) switchToTab(nextTab.id);
         }
         return;
       }
@@ -1915,6 +2363,7 @@ export default function App() {
       return;
     }
 
+    const hydratingTabId = activeTabId;
     for (let idx = 0; idx < paneCount; idx++) {
       const pane = panes[idx];
       if (!pane?.entry) continue;
@@ -1924,7 +2373,7 @@ export default function App() {
       const src = resolveImageSrc(pane.entry, engine);
       if (!src) continue;
       const sourceKey = pane.entry.path;
-      const lockKey = `${idx}:${sourceKey}`;
+      const lockKey = `${hydratingTabId}:${idx}:${sourceKey}`;
       if (hydratingRef.current.has(lockKey)) continue;
 
       hydratingRef.current.add(lockKey);
@@ -1937,8 +2386,9 @@ export default function App() {
 
       void createEditSessionFromSrc(src, sourceKey, fallbackSrc)
         .then((session) => {
-          setPanes((prev) =>
-            prev.map((p, pIdx) => {
+          updateTabById(hydratingTabId, (tab) => ({
+            ...tab,
+            panes: tab.panes.map((p, pIdx) => {
               if (
                 pIdx !== targetIdx ||
                 p.entry?.path !== sourceKey ||
@@ -1949,14 +2399,77 @@ export default function App() {
               }
               return { ...p, editSession: session };
             }),
-          );
+          }));
         })
         .catch(() => {})
         .finally(() => {
           hydratingRef.current.delete(lockKey);
         });
     }
-  }, [studioOpen, paneCount, panes, engine]);
+  }, [activeTabId, engine, paneCount, panes, studioOpen, updateTabById]);
+
+  const handleTabContextMenu = (e: React.MouseEvent, tabId: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const tabIdx = tabs.findIndex((t) => t.id === tabId);
+    const targetTab = tabs[tabIdx];
+    const targetEntry =
+      targetTab?.panes[targetTab.activePaneIndex]?.entry ??
+      targetTab?.panes.find((p) => p.entry !== null)?.entry ??
+      null;
+    const targetPath = targetEntry?.originPath ?? targetEntry?.path;
+    const canCopyPath = Boolean(
+      targetPath &&
+        !targetPath.startsWith("untitled://") &&
+        !targetPath.startsWith("clipboard://") &&
+        !targetPath.startsWith("item://") &&
+        !targetPath.startsWith("edit://"),
+    );
+
+    const items: ContextMenuEntry[] = [
+      {
+        id: "tab-new",
+        label: "New Tab",
+        shortcut: "Ctrl+T",
+        icon: FilePlus2,
+        onSelect: handleNewTab,
+      },
+      { type: "separator" },
+      {
+        id: "tab-close",
+        label: "Close Tab",
+        shortcut: "Ctrl+W",
+        icon: X,
+        onSelect: () => requestCloseTab(tabId),
+      },
+      {
+        id: "tab-close-others",
+        label: "Close Other Tabs",
+        disabled: tabs.length <= 1,
+        onSelect: () => requestCloseOtherTabs(tabId),
+      },
+      {
+        id: "tab-close-right",
+        label: "Close Tabs to the Right",
+        disabled: tabIdx < 0 || tabIdx >= tabs.length - 1,
+        onSelect: () => requestCloseTabsToRight(tabId),
+      },
+      ...(canCopyPath && targetPath
+        ? [
+            { type: "separator" } satisfies ContextMenuEntry,
+            {
+              id: "tab-copy-path",
+              label: "Copy File Path",
+              icon: Copy,
+              onSelect: () => {
+                void navigator.clipboard?.writeText(targetPath);
+              },
+            } satisfies ContextMenuEntry,
+          ]
+        : []),
+    ];
+    setContextMenu({ x: e.clientX, y: e.clientY, items });
+  };
   const handleAppContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target;
     if (
@@ -1967,6 +2480,10 @@ export default function App() {
     }
 
     e.preventDefault();
+    const paneEl =
+      target instanceof HTMLElement ? target.closest<HTMLElement>("[data-pane-index]") : null;
+    const rawCtxIdx = paneEl ? Number(paneEl.dataset.paneIndex) : activePaneIndex;
+    const ctxPaneIdx = Number.isFinite(rawCtxIdx) ? rawCtxIdx : activePaneIndex;
     const sess = activePane.editSession;
     const canUndoActive =
       Boolean(sess && (sess.undoStack.length > 0 || Boolean(sess.floating))) ||
@@ -2180,12 +2697,22 @@ export default function App() {
 
       items.push(
         { type: "separator" },
+        ...(paneCount > 1 && panes[ctxPaneIdx]?.entry
+          ? [
+              {
+                id: "ctx-move-pane-tab",
+                label: `Move Pane ${PANE_LABELS[ctxPaneIdx]} to New Tab`,
+                icon: ExternalLink,
+                onSelect: () => movePaneToNewTab(ctxPaneIdx),
+              } satisfies ContextMenuEntry,
+            ]
+          : []),
         {
           id: "ctx-close-pane",
           label: "Close View",
           icon: X,
           danger: true,
-          onSelect: () => requestClearPane(activePaneIndex),
+          onSelect: () => requestClearPane(ctxPaneIdx),
         },
       );
     }
@@ -2315,6 +2842,16 @@ export default function App() {
         onToggleCurtain={handleToggleCurtain}
         onCopyImage={() => void handleCopyImage()}
         onToggleStudio={() => setStudioOpen((v) => (activeIsNewImage ? true : !v))}
+      />
+
+      <TabBar
+        tabs={tabBarItems}
+        activeTabId={activeTabId}
+        onSelectTab={switchToTab}
+        onCloseTab={requestCloseTab}
+        onNewTab={handleNewTab}
+        onReorderTabs={handleReorderTabs}
+        onContextMenuTab={handleTabContextMenu}
       />
 
       {studioOpen && (
@@ -2614,6 +3151,7 @@ export default function App() {
           }
           setPaneEntry(activePaneIndex, item);
         }}
+        onMiddleClick={(item) => openEntryInNewTab(item)}
       />
 
       <NewImageModal
@@ -2630,10 +3168,15 @@ export default function App() {
       <UnsavedChangesModal
         open={pendingUnsaved !== null}
         targetDescription={
-          pendingUnsaved?.kind === "app"
-            ? pendingUnsaved.dirtyIndices.length > 1
-              ? `${pendingUnsaved.dirtyIndices.length} open panes`
-              : `Pane ${PANE_LABELS[pendingUnsaved.dirtyIndices[0]]} (${panes[pendingUnsaved.dirtyIndices[0]]?.entry?.name ?? "Image"})`
+          pendingUnsaved?.kind === "app" || pendingUnsaved?.kind === "close_tabs"
+            ? pendingUnsaved.dirtyTargets.length > 1
+              ? `${pendingUnsaved.dirtyTargets.length} unsaved documents`
+              : (() => {
+                  const first = pendingUnsaved.dirtyTargets[0];
+                  const t = tabs.find((x) => x.id === first?.tabId);
+                  const p = first ? t?.panes[first.paneIndex] : undefined;
+                  return `Pane ${PANE_LABELS[first?.paneIndex ?? 0]} (${p?.entry?.name ?? "Image"})`;
+                })()
             : pendingUnsaved
               ? `Pane ${PANE_LABELS[pendingUnsaved.paneIndex]} (${panes[pendingUnsaved.paneIndex]?.entry?.name ?? "Image"})`
               : "This document"
@@ -2652,11 +3195,173 @@ export default function App() {
         onSave={() => {
           const pending = pendingUnsaved;
           if (!pending) return;
-          const targetIdx =
-            pending.kind === "app" ? pending.dirtyIndices[0] : pending.paneIndex;
+          if (pending.kind === "app" || pending.kind === "close_tabs") {
+            const first = pending.dirtyTargets[0];
+            if (!first) return;
+            switchToTab(first.tabId);
+            updateTabById(first.tabId, (tab) => ({ ...tab, activePaneIndex: first.paneIndex }));
+            continueAfterSaveRef.current = pending;
+            setPendingUnsaved(null);
+            void handleSavePane(first.paneIndex);
+            return;
+          }
           continueAfterSaveRef.current = pending;
           setPendingUnsaved(null);
-          void handleSavePane(targetIdx);
+          void handleSavePane(pending.paneIndex);
+        }}
+      />
+
+      <DropActionModal
+        open={pendingDrop !== null}
+        fileNames={
+          pendingDrop
+            ? pendingDrop.entries.length > 0
+              ? pendingDrop.entries.map((item) => item.name)
+              : pendingDrop.paths.map((p) => p.split(/[\\/]/).pop() || p)
+            : []
+        }
+        isEditMode={studioOpen}
+        onCancel={() => setPendingDrop(null)}
+        onOpenNewTab={async () => {
+          const drop = pendingDrop;
+          setPendingDrop(null);
+          if (!drop) return;
+          if (drop.entries.length > 0) {
+            openEntriesInNewTab(drop.entries);
+            return;
+          }
+          if (drop.paths[0]) {
+            try {
+              const listing = await openPath(drop.paths[0]);
+              const chosen =
+                listing.files.find((f) => f.path === listing.active_file) ??
+                listing.files[0] ??
+                null;
+              if (chosen) {
+                openEntryInNewTab(chosen, listing.files);
+              }
+            } catch (err) {
+              console.error("Failed to open dropped path in new tab:", err);
+            }
+          }
+        }}
+        onOpenSplitPane={async () => {
+          const drop = pendingDrop;
+          setPendingDrop(null);
+          if (!drop) return;
+          let resolved = drop.entries;
+          let resolvedListing: ImageEntry[] | undefined;
+          if (resolved.length === 0 && drop.paths[0]) {
+            try {
+              const listing = await openPath(drop.paths[0]);
+              const chosen =
+                listing.files.find((f) => f.path === listing.active_file) ??
+                listing.files[0] ??
+                null;
+              if (chosen) {
+                resolved = [chosen];
+                resolvedListing = listing.files;
+              }
+            } catch {
+              return;
+            }
+          }
+          if (resolved.length === 0) return;
+
+          const curPanes = panesRef.current;
+          const freeSlots: number[] = [];
+          for (let i = 0; i < 6; i++) {
+            if (i !== drop.targetPaneIndex && !curPanes[i]?.entry) {
+              freeSlots.push(i);
+            }
+          }
+          if (freeSlots.length === 0) {
+            freeSlots.push(drop.targetPaneIndex === 0 ? 1 : 0);
+          }
+
+          let maxIdxUsed = visiblePaneCount(layout) - 1;
+          resolved.slice(0, freeSlots.length).forEach((entry, i) => {
+            const slotIdx = freeSlots[i];
+            if (slotIdx > maxIdxUsed) maxIdxUsed = slotIdx;
+            setPaneEntry(slotIdx, entry, resolved.length === 1 ? resolvedListing : undefined);
+          });
+          const neededCount = maxIdxUsed + 1;
+          if (neededCount <= 2 && layout === "1") {
+            setLayout("2h");
+          } else if (neededCount <= 4 && (layout === "1" || layout === "2h" || layout === "2v")) {
+            setLayout("4");
+          } else if (neededCount > 4) {
+            setLayout("6");
+          }
+          setActivePaneIndex(freeSlots[0]);
+          setCurtainMode(false);
+        }}
+        onPrimaryTargetAction={async () => {
+          const drop = pendingDrop;
+          setPendingDrop(null);
+          if (!drop) return;
+          const targetIdx = drop.targetPaneIndex;
+
+          if (studioOpen) {
+            let entriesToAdd = drop.entries;
+            if (entriesToAdd.length === 0 && drop.paths[0]) {
+              try {
+                const listing = await openPath(drop.paths[0]);
+                const chosen =
+                  listing.files.find((f) => f.path === listing.active_file) ??
+                  listing.files[0] ??
+                  null;
+                if (chosen) entriesToAdd = [chosen];
+              } catch {
+                return;
+              }
+            }
+            if (entriesToAdd.length === 0) return;
+
+            const targetPane = panesRef.current[targetIdx];
+            if (!targetPane?.entry) return;
+            let session = targetPane.editSession;
+            if (!session) {
+              const baseSrc = resolveImageSrc(targetPane.entry, engine);
+              if (!baseSrc) return;
+              const engineBase = engineBaseUrl(engine);
+              const fallbackSrc =
+                engineBase && !targetPane.entry.objectUrl
+                  ? `${engineBase}/image/render?path=${encodeURIComponent(targetPane.entry.path)}`
+                  : undefined;
+              session = await createEditSessionFromSrc(
+                baseSrc,
+                targetPane.entry.path,
+                fallbackSrc,
+              );
+            }
+            for (const entry of entriesToAdd) {
+              const layerSrc = resolveImageSrc(entry, engine);
+              if (!layerSrc) continue;
+              session = await addImageLayerFromSrc(session, layerSrc, entry.name);
+            }
+            const nextSession = session;
+            setPanes((prev) =>
+              prev.map((p, i) => (i === targetIdx ? { ...p, editSession: nextSession } : p)),
+            );
+            return;
+          }
+
+          if (isPaneDirty(panesRef.current[targetIdx])) {
+            setPendingUnsaved({
+              kind: "drop_paths",
+              paneIndex: targetIdx,
+              paths: drop.paths,
+            });
+            return;
+          }
+          if (drop.entries.length > 1) {
+            populateMultipleEntries(drop.entries);
+            return;
+          }
+          if (drop.paths[0]) {
+            void loadTargetPathRef.current(drop.paths[0], targetIdx);
+          }
         }}
       />
 
