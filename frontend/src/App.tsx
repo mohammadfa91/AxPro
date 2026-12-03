@@ -62,6 +62,7 @@ import {
   inspectDroppedPaths,
   isTauriRuntime,
   NATIVE_EXPORT_FORMATS,
+  openDetachedTabWindow,
   openExternalUrl,
   openPath,
   parentDirOf,
@@ -69,6 +70,8 @@ import {
   pickImageFiles,
   requestExportSave,
   resolveImageSrc,
+  revealInExplorer,
+  takeDetachedTab,
   transformEngineImage,
 } from "./api/axpro";
 import { BatchModal } from "./components/BatchModal";
@@ -83,6 +86,7 @@ import { ItemInspectorModal } from "./components/ItemInspectorModal";
 import type { MaskCanvasHandle } from "./components/MaskCanvasLayer";
 import { NewImageModal, type NewCanvasFill } from "./components/NewImageModal";
 import { SaveAsModal } from "./components/SaveAsModal";
+import { SplitPaneLimitModal } from "./components/SplitPaneLimitModal";
 import { StudioPanel } from "./components/StudioPanel";
 import { TabBar, type TabBarItem } from "./components/TabBar";
 import { TitleBar } from "./components/TitleBar";
@@ -198,6 +202,20 @@ function makeEmptyPane(): PaneState {
 
 const EMPTY_PANES = (): PaneState[] => Array.from({ length: 6 }, makeEmptyPane);
 
+function isNewImageEntry(entry?: ImageEntry | null): boolean {
+  return Boolean(entry && entry.path.startsWith("untitled://") && !entry.originPath);
+}
+
+function isPaneDirty(pane?: PaneState | null): boolean {
+  return Boolean(
+    pane?.entry &&
+      (pane.editSession?.dirty ||
+        pane.editSession?.floating ||
+        pane.historyIndex !== pane.savedHistoryIndex ||
+        isNewImageEntry(pane.entry)),
+  );
+}
+
 interface WorkspaceTab {
   id: string;
   panes: PaneState[];
@@ -280,6 +298,8 @@ export default function App() {
     const first = createWorkspaceTab();
     return { tabs: [first], activeTabId: first.id };
   });
+  const [selectedTabIds, setSelectedTabIds] = useState<string[]>([]);
+  const lastSelectedTabIdRef = useRef<string | null>(null);
   const tabs = tabsState.tabs;
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === tabsState.activeTabId) ?? tabs[0],
@@ -377,6 +397,8 @@ export default function App() {
     setCropActive(false);
     setCropRect(null);
     setMaskEditor((m) => (m.active ? { ...m, active: false } : m));
+    setSelectedTabIds([]);
+    lastSelectedTabIdRef.current = tabId;
     setTabsState((prev) => {
       if (prev.activeTabId === tabId || !prev.tabs.some((t) => t.id === tabId)) {
         return prev;
@@ -390,6 +412,8 @@ export default function App() {
     setCropActive(false);
     setCropRect(null);
     setMaskEditor((m) => (m.active ? { ...m, active: false } : m));
+    setSelectedTabIds([]);
+    lastSelectedTabIdRef.current = fresh.id;
     setTabsState((prev) => ({
       tabs: [...prev.tabs, fresh],
       activeTabId: fresh.id,
@@ -541,6 +565,7 @@ export default function App() {
     setCropActive(false);
     setCropRect(null);
     setMaskEditor((m) => (m.active ? { ...m, active: false } : m));
+    setSelectedTabIds((prev) => prev.filter((id) => !removeSet.has(id)));
     setTabsState((prev) => {
       const removedTabs = prev.tabs.filter((t) => removeSet.has(t.id));
       for (const rt of removedTabs) {
@@ -636,6 +661,147 @@ export default function App() {
     });
   }, []);
 
+  const handleTabClick = useCallback(
+    (tabId: string, e: React.MouseEvent) => {
+      const curTabs = tabsRef.current;
+      if (e.ctrlKey || e.metaKey) {
+        setSelectedTabIds((prev) => {
+          const base = prev.length > 0 ? prev : [activeTabIdRef.current];
+          const exists = base.includes(tabId);
+          const next = exists ? base.filter((id) => id !== tabId) : [...base, tabId];
+          return next.length <= 1 ? [] : next;
+        });
+        lastSelectedTabIdRef.current = tabId;
+        return;
+      }
+      if (e.shiftKey) {
+        const anchorId = lastSelectedTabIdRef.current ?? activeTabIdRef.current;
+        const aIdx = curTabs.findIndex((t) => t.id === anchorId);
+        const bIdx = curTabs.findIndex((t) => t.id === tabId);
+        if (aIdx >= 0 && bIdx >= 0) {
+          const start = Math.min(aIdx, bIdx);
+          const end = Math.max(aIdx, bIdx);
+          const rangeIds = curTabs.slice(start, end + 1).map((t) => t.id);
+          setSelectedTabIds(rangeIds.length > 1 ? rangeIds : []);
+          return;
+        }
+      }
+      switchToTab(tabId);
+    },
+    [switchToTab],
+  );
+
+  const mergeSelectedTabs = useCallback(() => {
+    const selSet = new Set(selectedTabIds);
+    if (selSet.size < 2) return;
+
+    setCropActive(false);
+    setCropRect(null);
+    setMaskEditor((m) => (m.active ? { ...m, active: false } : m));
+    setSelectedTabIds([]);
+
+    setTabsState((prev) => {
+      const firstSelectedIdx = prev.tabs.findIndex((t) => selSet.has(t.id));
+      if (firstSelectedIdx < 0) return prev;
+      const selectedTabs = prev.tabs.filter((t) => selSet.has(t.id));
+      const collectedPanes = selectedTabs.flatMap((t) => t.panes.filter((p) => p.entry !== null));
+      const anyStudio = selectedTabs.some((t) => t.studioOpen);
+
+      const layoutForCount = (count: number): LayoutMode => {
+        if (count <= 1) return "1";
+        if (count === 2) return "2h";
+        if (count <= 4) return "4";
+        return "6";
+      };
+
+      const mergedTabs: WorkspaceTab[] = [];
+      if (collectedPanes.length === 0) {
+        mergedTabs.push(createWorkspaceTab({ studioOpen: anyStudio }));
+      } else {
+        for (let i = 0; i < collectedPanes.length; i += 6) {
+          const chunk = collectedPanes.slice(i, i + 6);
+          const nextPanes = EMPTY_PANES();
+          chunk.forEach((p, idx) => {
+            nextPanes[idx] = { ...p };
+          });
+          mergedTabs.push(
+            createWorkspaceTab({
+              panes: nextPanes,
+              activePaneIndex: 0,
+              layout: layoutForCount(chunk.length),
+              studioOpen: anyStudio || chunk.some((p) => Boolean(p.editSession?.dirty)),
+            }),
+          );
+        }
+      }
+
+      const nextTabs: WorkspaceTab[] = [];
+      let inserted = false;
+      for (const tab of prev.tabs) {
+        if (selSet.has(tab.id)) {
+          if (!inserted) {
+            nextTabs.push(...mergedTabs);
+            inserted = true;
+          }
+          continue;
+        }
+        nextTabs.push(tab);
+      }
+
+      return {
+        tabs: nextTabs,
+        activeTabId: mergedTabs[0].id,
+      };
+    });
+  }, [selectedTabIds]);
+
+  const handleDetachTabToWindow = useCallback(
+    async (tabId: string, screenX?: number, screenY?: number) => {
+      if (!isTauriRuntime()) return;
+      const tab = tabsRef.current.find((t) => t.id === tabId);
+      if (!tab) return;
+
+      const serializedPanes = tab.panes.map((p) => {
+        if (!p.entry) return null;
+        const dirtyDataUrl =
+          p.editSession && (p.editSession.dirty || p.editSession.floating)
+            ? exportSessionPngDataUrl(p.editSession)
+            : undefined;
+        const entry = dirtyDataUrl
+          ? {
+              ...p.entry,
+              originPath: p.entry.originPath ?? (p.entry.objectUrl ? undefined : p.entry.path),
+              objectUrl: dirtyDataUrl,
+            }
+          : p.entry;
+        return {
+          entry,
+          files: p.files,
+          savedHistoryIndex: dirtyDataUrl ? -1 : p.savedHistoryIndex,
+          transform: p.transform,
+          naturalSize: p.naturalSize,
+        };
+      });
+
+      const payload = {
+        activePaneIndex: tab.activePaneIndex,
+        layout: tab.layout,
+        studioOpen: tab.studioOpen,
+        syncPanZoom: tab.syncPanZoom,
+        curtainMode: tab.curtainMode,
+        panes: serializedPanes,
+      };
+
+      try {
+        await openDetachedTabWindow(JSON.stringify(payload), screenX, screenY);
+        closeTabsImmediate([tabId]);
+      } catch (err) {
+        console.error("Failed to detach tab into new window:", err);
+      }
+    },
+    [closeTabsImmediate],
+  );
+
   const tabBarItems: TabBarItem[] = useMemo(
     () =>
       tabs.map((tab) => {
@@ -711,6 +877,13 @@ export default function App() {
     paths: string[];
     entries: ImageEntry[];
   } | null>(null);
+  const [pendingSplitLimit, setPendingSplitLimit] = useState<{
+    entries: ImageEntry[];
+    maxCount: number;
+    occupiedCount: number;
+    mode: "current_tab" | "new_tab";
+    preferredPaneIndex?: number;
+  } | null>(null);
   const [copySuccess, setCopySuccess] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const lastCopiedRegionRef = useRef<{
@@ -763,18 +936,6 @@ export default function App() {
   const panesRef = useRef(panes);
   panesRef.current = panes;
   const hydratingRef = useRef<Set<string>>(new Set());
-
-  const isNewImageEntry = (entry?: ImageEntry | null): boolean =>
-    Boolean(entry && entry.path.startsWith("untitled://") && !entry.originPath);
-
-  const isPaneDirty = (pane?: PaneState | null): boolean =>
-    Boolean(
-      pane?.entry &&
-        (pane.editSession?.dirty ||
-          pane.editSession?.floating ||
-          pane.historyIndex !== pane.savedHistoryIndex ||
-          isNewImageEntry(pane.entry)),
-    );
 
   const activeIsNewImage = isNewImageEntry(activePane.entry);
 
@@ -991,6 +1152,64 @@ export default function App() {
     });
   }, []);
 
+  const openEntriesIntoFreePanes = useCallback(
+    (entries: ImageEntry[], preferredStartIdx?: number, singleListing?: ImageEntry[]) => {
+      if (entries.length === 0) return;
+      const curPanes = panesRef.current;
+      const freeSlots: number[] = [];
+      if (
+        typeof preferredStartIdx === "number" &&
+        preferredStartIdx >= 0 &&
+        preferredStartIdx < 6 &&
+        !curPanes[preferredStartIdx]?.entry
+      ) {
+        freeSlots.push(preferredStartIdx);
+      }
+      for (let i = 0; i < 6; i++) {
+        if (!curPanes[i]?.entry && !freeSlots.includes(i)) {
+          freeSlots.push(i);
+        }
+      }
+      if (freeSlots.length === 0) return;
+
+      const assigned = entries.slice(0, freeSlots.length);
+      let maxIdxUsed = visiblePaneCount(layout) - 1;
+      assigned.forEach((entry, i) => {
+        const slotIdx = freeSlots[i];
+        if (slotIdx > maxIdxUsed) maxIdxUsed = slotIdx;
+        setPaneEntry(slotIdx, entry, assigned.length === 1 ? singleListing : undefined);
+        if (!singleListing && !entry.objectUrl) {
+          void openPath(entry.path)
+            .then((listing) => {
+              setPanes((prev) =>
+                prev.map((pane, pIdx) => {
+                  if (pIdx !== slotIdx) return pane;
+                  const basePath = pane.history[0]?.path ?? pane.entry?.path;
+                  if (basePath !== entry.path) return pane;
+                  return { ...pane, files: listing.files };
+                }),
+              );
+            })
+            .catch(() => {});
+        }
+      });
+
+      const neededCount = maxIdxUsed + 1;
+      if (neededCount === 2 && layout === "1") {
+        setLayout("2h");
+      } else if (neededCount >= 3 && neededCount <= 4 && layout !== "6") {
+        setLayout("4");
+      } else if (neededCount >= 5) {
+        setLayout("6");
+      }
+      setActivePaneIndex(freeSlots[0]);
+      setCurtainMode(false);
+    },
+    [layout, setActivePaneIndex, setCurtainMode, setLayout, setPaneEntry, setPanes],
+  );
+  const openEntriesIntoFreePanesRef = useRef(openEntriesIntoFreePanes);
+  openEntriesIntoFreePanesRef.current = openEntriesIntoFreePanes;
+
   const loadTargetPath = useCallback(
     async (path: string, targetPaneIdx?: number) => {
       try {
@@ -1020,13 +1239,63 @@ export default function App() {
       const status = await getEngineStatus();
       setEngine(status);
 
-      const launch = await getLaunchTarget();
-      if (launch) {
-        const initial =
-          launch.files.find((f) => f.path === launch.active_file) ??
-          launch.files[0] ??
-          null;
-        setPaneEntry(0, initial, launch.files);
+      const detachToken = new URLSearchParams(window.location.search).get("detach");
+      if (detachToken) {
+        try {
+          const raw = await takeDetachedTab(detachToken);
+          if (raw) {
+            const parsed = JSON.parse(raw) as {
+              activePaneIndex?: number;
+              layout?: LayoutMode;
+              studioOpen?: boolean;
+              syncPanZoom?: boolean;
+              curtainMode?: boolean;
+              panes?: Array<{
+                entry: ImageEntry;
+                files?: ImageEntry[];
+                savedHistoryIndex?: number;
+                transform?: ViewportTransform;
+                naturalSize?: { width: number; height: number } | null;
+              } | null>;
+            };
+            updateActiveTab((tab) => {
+              const nextPanes = EMPTY_PANES();
+              (parsed.panes ?? []).slice(0, 6).forEach((item, idx) => {
+                if (!item?.entry) return;
+                nextPanes[idx] = {
+                  ...makeEmptyPane(),
+                  entry: item.entry,
+                  files: item.files && item.files.length > 0 ? item.files : [item.entry],
+                  history: [item.entry],
+                  historyIndex: 0,
+                  savedHistoryIndex: item.savedHistoryIndex ?? 0,
+                  transform: item.transform ?? { ...DEFAULT_TRANSFORM },
+                  naturalSize: item.naturalSize ?? null,
+                };
+              });
+              return {
+                ...tab,
+                panes: nextPanes,
+                activePaneIndex: parsed.activePaneIndex ?? 0,
+                layout: parsed.layout ?? "1",
+                studioOpen: Boolean(parsed.studioOpen),
+                syncPanZoom: parsed.syncPanZoom ?? true,
+                curtainMode: Boolean(parsed.curtainMode),
+              };
+            });
+          }
+        } catch (err) {
+          console.error("Failed to hydrate detached tab:", err);
+        }
+      } else {
+        const launch = await getLaunchTarget();
+        if (launch) {
+          const initial =
+            launch.files.find((f) => f.path === launch.active_file) ??
+            launch.files[0] ??
+            null;
+          setPaneEntry(0, initial, launch.files);
+        }
       }
 
       if (isTauriRuntime()) {
@@ -1074,8 +1343,20 @@ export default function App() {
               });
               return;
             }
+            const occupiedCount = panesRef.current.filter((p) => p.entry !== null).length;
+            const freeCount = 6 - occupiedCount;
+            if (entries.length > freeCount) {
+              setPendingSplitLimit({
+                entries,
+                maxCount: freeCount,
+                occupiedCount,
+                mode: "current_tab",
+                preferredPaneIndex: targetIdx,
+              });
+              return;
+            }
             if (entries.length > 1) {
-              populateMultipleEntries(entries);
+              openEntriesIntoFreePanesRef.current(entries, targetIdx);
               return;
             }
             const first = dropped[0];
@@ -2427,6 +2708,17 @@ export default function App() {
     );
 
     const items: ContextMenuEntry[] = [
+      ...(selectedTabIds.length > 1 && selectedTabIds.includes(tabId)
+        ? [
+            {
+              id: "tab-merge-selected",
+              label: `Merge ${selectedTabIds.length} Selected Tabs as Panes`,
+              icon: Columns2,
+              onSelect: mergeSelectedTabs,
+            } satisfies ContextMenuEntry,
+            { type: "separator" } satisfies ContextMenuEntry,
+          ]
+        : []),
       {
         id: "tab-new",
         label: "New Tab",
@@ -2434,6 +2726,18 @@ export default function App() {
         icon: FilePlus2,
         onSelect: handleNewTab,
       },
+      ...(isTauriRuntime()
+        ? [
+            {
+              id: "tab-new-window",
+              label: "Open Tab in New Window",
+              icon: ExternalLink,
+              onSelect: () => {
+                void handleDetachTabToWindow(tabId);
+              },
+            } satisfies ContextMenuEntry,
+          ]
+        : []),
       { type: "separator" },
       {
         id: "tab-close",
@@ -2458,11 +2762,11 @@ export default function App() {
         ? [
             { type: "separator" } satisfies ContextMenuEntry,
             {
-              id: "tab-copy-path",
-              label: "Copy File Path",
-              icon: Copy,
+              id: "tab-open-explorer",
+              label: "Open in Explorer",
+              icon: FolderOpen,
               onSelect: () => {
-                void navigator.clipboard?.writeText(targetPath);
+                void revealInExplorer(targetPath);
               },
             } satisfies ContextMenuEntry,
           ]
@@ -2798,6 +3102,9 @@ export default function App() {
         appVersion={appVersion}
         updateAvailable={Boolean(updateInfo?.update_available)}
         latestVersion={updateInfo?.latest_version}
+        selectedTabCount={selectedTabIds.length}
+        onMergeSelectedTabs={mergeSelectedTabs}
+        onClearTabSelection={() => setSelectedTabIds([])}
         onOpenUpdateModal={() => {
           setUpdateModalOpen(true);
           if (!checkingUpdates) void handleCheckUpdates(false);
@@ -2847,10 +3154,14 @@ export default function App() {
       <TabBar
         tabs={tabBarItems}
         activeTabId={activeTabId}
-        onSelectTab={switchToTab}
+        selectedTabIds={selectedTabIds}
+        onSelectTab={handleTabClick}
         onCloseTab={requestCloseTab}
         onNewTab={handleNewTab}
         onReorderTabs={handleReorderTabs}
+        onDetachTab={(tabId, sx, sy) => {
+          void handleDetachTabToWindow(tabId, sx, sy);
+        }}
         onContextMenuTab={handleTabContextMenu}
       />
 
@@ -3221,11 +3532,27 @@ export default function App() {
             : []
         }
         isEditMode={studioOpen}
+        splitPaneDisabled={panes.filter((p) => p.entry !== null).length >= 6}
+        splitPaneSubtitle={(() => {
+          const occupied = panes.filter((p) => p.entry !== null).length;
+          const free = 6 - occupied;
+          if (free <= 0) return "All 6 split panes are already occupied.";
+          return `Open in available split pane (${free} of 6 slot${free === 1 ? "" : "s"} free).`;
+        })()}
         onCancel={() => setPendingDrop(null)}
         onOpenNewTab={async () => {
           const drop = pendingDrop;
           setPendingDrop(null);
           if (!drop) return;
+          if (drop.entries.length > 6) {
+            setPendingSplitLimit({
+              entries: drop.entries,
+              maxCount: 6,
+              occupiedCount: 0,
+              mode: "new_tab",
+            });
+            return;
+          }
           if (drop.entries.length > 0) {
             openEntriesInNewTab(drop.entries);
             return;
@@ -3249,6 +3576,11 @@ export default function App() {
           const drop = pendingDrop;
           setPendingDrop(null);
           if (!drop) return;
+          const curPanes = panesRef.current;
+          const occupiedCount = curPanes.filter((p) => p.entry !== null).length;
+          const freeCount = 6 - occupiedCount;
+          if (freeCount <= 0) return;
+
           let resolved = drop.entries;
           let resolvedListing: ImageEntry[] | undefined;
           if (resolved.length === 0 && drop.paths[0]) {
@@ -3268,33 +3600,16 @@ export default function App() {
           }
           if (resolved.length === 0) return;
 
-          const curPanes = panesRef.current;
-          const freeSlots: number[] = [];
-          for (let i = 0; i < 6; i++) {
-            if (i !== drop.targetPaneIndex && !curPanes[i]?.entry) {
-              freeSlots.push(i);
-            }
+          if (resolved.length > freeCount) {
+            setPendingSplitLimit({
+              entries: resolved,
+              maxCount: freeCount,
+              occupiedCount,
+              mode: "current_tab",
+            });
+            return;
           }
-          if (freeSlots.length === 0) {
-            freeSlots.push(drop.targetPaneIndex === 0 ? 1 : 0);
-          }
-
-          let maxIdxUsed = visiblePaneCount(layout) - 1;
-          resolved.slice(0, freeSlots.length).forEach((entry, i) => {
-            const slotIdx = freeSlots[i];
-            if (slotIdx > maxIdxUsed) maxIdxUsed = slotIdx;
-            setPaneEntry(slotIdx, entry, resolved.length === 1 ? resolvedListing : undefined);
-          });
-          const neededCount = maxIdxUsed + 1;
-          if (neededCount <= 2 && layout === "1") {
-            setLayout("2h");
-          } else if (neededCount <= 4 && (layout === "1" || layout === "2h" || layout === "2v")) {
-            setLayout("4");
-          } else if (neededCount > 4) {
-            setLayout("6");
-          }
-          setActivePaneIndex(freeSlots[0]);
-          setCurtainMode(false);
+          openEntriesIntoFreePanes(resolved, undefined, resolvedListing);
         }}
         onPrimaryTargetAction={async () => {
           const drop = pendingDrop;
@@ -3362,6 +3677,25 @@ export default function App() {
           if (drop.paths[0]) {
             void loadTargetPathRef.current(drop.paths[0], targetIdx);
           }
+        }}
+      />
+
+      <SplitPaneLimitModal
+        open={pendingSplitLimit !== null}
+        entries={pendingSplitLimit?.entries ?? []}
+        maxCount={pendingSplitLimit?.maxCount ?? 6}
+        occupiedCount={pendingSplitLimit?.occupiedCount ?? 0}
+        targetLabel={pendingSplitLimit?.mode === "new_tab" ? "New Tab" : "Split View"}
+        onCancel={() => setPendingSplitLimit(null)}
+        onConfirm={(selected) => {
+          const pending = pendingSplitLimit;
+          setPendingSplitLimit(null);
+          if (!pending || selected.length === 0) return;
+          if (pending.mode === "new_tab") {
+            openEntriesInNewTab(selected);
+            return;
+          }
+          openEntriesIntoFreePanes(selected, pending.preferredPaneIndex);
         }}
       />
 

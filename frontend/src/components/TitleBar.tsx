@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Minus, Square, X } from "lucide-react";
+import { Columns2, Minus, Square, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { ImageEntry } from "../api/axpro";
 import { isTauriRuntime } from "../api/axpro";
@@ -12,6 +12,9 @@ interface TitleBarProps {
   appVersion?: string;
   updateAvailable?: boolean;
   latestVersion?: string;
+  selectedTabCount?: number;
+  onMergeSelectedTabs?: () => void;
+  onClearTabSelection?: () => void;
   onOpenUpdateModal?: () => void;
 }
 
@@ -38,6 +41,9 @@ export function TitleBar({
   appVersion,
   updateAvailable = false,
   latestVersion,
+  selectedTabCount = 0,
+  onMergeSelectedTabs,
+  onClearTabSelection,
   onOpenUpdateModal,
 }: TitleBarProps) {
   const inTauri = isTauriRuntime();
@@ -99,7 +105,7 @@ export function TitleBar({
             AxPro
           </span>
 
-          {activeEntry && (
+          {selectedTabCount > 1 && onMergeSelectedTabs ? null : activeEntry ? (
             <>
               <span data-tauri-drag-region className="text-neutral-700">
                 —
@@ -117,8 +123,32 @@ export function TitleBar({
                 />
               )}
             </>
-          )}
+          ) : null}
         </div>
+
+        {selectedTabCount > 1 && onMergeSelectedTabs && (
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={onMergeSelectedTabs}
+              title={`Merge ${selectedTabCount} selected tabs into split panes (up to 6 per tab)`}
+              className="px-2.5 py-0.5 rounded-full bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/50 text-sky-200 text-[11px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <Columns2 className="w-3 h-3 text-sky-400" />
+              <span>Merge {selectedTabCount} Tabs as Panes</span>
+            </button>
+            {onClearTabSelection && (
+              <button
+                type="button"
+                onClick={onClearTabSelection}
+                title="Clear tab selection (Esc)"
+                className="p-0.5 rounded-full hover:bg-neutral-800 text-neutral-400 hover:text-neutral-200 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+        )}
 
         {studioOpen && (
           <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-[9px] font-medium text-sky-300 uppercase tracking-wider shrink-0">

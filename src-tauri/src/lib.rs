@@ -86,6 +86,20 @@ struct EngineInstallLock(Arc<AtomicBool>);
 #[derive(Clone)]
 struct BatchCancelState(Arc<Mutex<Arc<AtomicBool>>>);
 
+struct DetachedTabStore {
+    next_id: std::sync::atomic::AtomicU64,
+    payloads: Mutex<std::collections::HashMap<String, String>>,
+}
+
+impl DetachedTabStore {
+    fn new() -> Self {
+        Self {
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            payloads: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
 fn ext_lower(path: &Path) -> String {
     path.extension()
         .and_then(|s| s.to_str())
@@ -548,6 +562,60 @@ fn is_allowed_external_url(url: &str) -> bool {
 }
 
 #[tauri::command]
+fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Empty path".to_string());
+    }
+    let p = Path::new(trimmed);
+    if !p.exists() {
+        return Err(format!("Path does not exist: {trimmed}"));
+    }
+
+    #[cfg(windows)]
+    {
+        if p.is_file() {
+            Command::new("explorer.exe")
+                .args(["/select,", trimmed])
+                .spawn()
+                .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+        } else {
+            Command::new("explorer.exe")
+                .arg(trimmed)
+                .spawn()
+                .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("open");
+        if p.is_file() {
+            cmd.arg("-R");
+        }
+        cmd.arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to open Finder: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let target = if p.is_file() {
+            p.parent().unwrap_or(p)
+        } else {
+            p
+        };
+        Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed to open file manager: {e}"))?;
+        return Ok(());
+    }
+}
+
+#[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim().to_string();
     if !is_allowed_external_url(&trimmed) {
@@ -974,6 +1042,48 @@ fn native_cancel_batch(cancel_state: State<'_, BatchCancelState>) {
     }
 }
 
+#[tauri::command]
+async fn open_detached_tab_window(
+    app: tauri::AppHandle,
+    store: State<'_, DetachedTabStore>,
+    payload_json: String,
+    screen_x: Option<f64>,
+    screen_y: Option<f64>,
+) -> Result<(), String> {
+    let seq = store.next_id.fetch_add(1, AtomicOrdering::Relaxed);
+    let token = format!("detach-{seq}");
+    if let Ok(mut guard) = store.payloads.lock() {
+        guard.insert(token.clone(), payload_json);
+    }
+
+    let label = format!("axpro-win-{seq}");
+    let url = tauri::WebviewUrl::App(format!("index.html?detach={token}").into());
+    let mut builder = tauri::WebviewWindowBuilder::new(&app, label, url)
+        .title("AxPro")
+        .inner_size(1200.0, 800.0)
+        .min_inner_size(800.0, 560.0)
+        .decorations(false)
+        .resizable(true);
+
+    if let (Some(x), Some(y)) = (screen_x, screen_y) {
+        builder = builder.position((x - 160.0).max(0.0), (y - 24.0).max(0.0));
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("Failed to open detached window: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn take_detached_tab(store: State<'_, DetachedTabStore>, token: String) -> Option<String> {
+    store
+        .payloads
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.remove(&token))
+}
+
 pub fn run() {
     let engine_state = EngineState(Arc::new(Mutex::new(EngineRuntime {
         status: EngineStatus {
@@ -985,6 +1095,7 @@ pub fn run() {
     })));
     let install_lock = EngineInstallLock(Arc::new(AtomicBool::new(false)));
     let batch_cancel = BatchCancelState(Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))));
+    let detached_tabs = DetachedTabStore::new();
     let win_tracker = window_state::WindowStateTracker::new();
     let setup_win_tracker = win_tracker.clone();
 
@@ -993,6 +1104,7 @@ pub fn run() {
         .manage(engine_state.clone())
         .manage(install_lock)
         .manage(batch_cancel)
+        .manage(detached_tabs)
         .invoke_handler(tauri::generate_handler![
             get_launch_target,
             open_path,
@@ -1005,6 +1117,7 @@ pub fn run() {
             get_engine_status,
             get_app_version,
             open_external_url,
+            reveal_in_explorer,
             check_for_updates,
             download_and_launch_update,
             install_python_engine,
@@ -1012,7 +1125,9 @@ pub fn run() {
             native_export_preview,
             native_save_image,
             native_start_batch,
-            native_cancel_batch
+            native_cancel_batch,
+            open_detached_tab_window,
+            take_detached_tab
         ])
         .setup(move |app| {
             setup_win_tracker.restore_and_attach(app.handle());

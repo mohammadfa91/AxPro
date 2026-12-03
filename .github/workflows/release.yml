@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -45,6 +47,27 @@ jobs:
       - name: Run Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
+      - name: Generate release notes
+        shell: pwsh
+        run: |
+          $curRef = "${{ github.ref_name }}"
+          $allTags = git tag --list "v*" --sort=-v:refname
+          $prevTag = ($allTags | Where-Object { $_ -ne $curRef } | Select-Object -First 1)
+          if ($prevTag) {
+            $rawCommits = git log "$prevTag..HEAD" --pretty=format:"- %s"
+          } else {
+            $rawCommits = git log -n 20 --pretty=format:"- %s"
+          }
+          $commits = ($rawCommits | Where-Object { $_ -and ($_ -notmatch "^- Bump version to ") })
+          if (-not $commits) {
+            $commits = $rawCommits
+          }
+          $changesText = ($commits -join "`n")
+          $compareLine = if ($prevTag) { "`n`n**Full Changelog**: https://github.com/${{ github.repository }}/compare/$prevTag...$curRef" } else { "" }
+          $body = "## What's Changed`n$changesText$compareLine`n`n---`n> Windows installer (unsigned early build: SmartScreen -> *More info* -> *Run anyway*). Viewer & Canvas2D editing work standalone; Python 3.11+ enables local AI & plugins."
+          $eof = "RELEASE_BODY_EOF"
+          Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_BODY<<$eof`n$body`n$eof"
+
       - name: Build Tauri bundle
         uses: tauri-apps/tauri-action@v0
         env:
@@ -52,6 +75,6 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "AxPro v__VERSION__"
-          releaseBody: "Download the Windows installer below. Note: early builds are unsigned (SmartScreen: click More info -> Run anyway). Viewer & Canvas2D editing work standalone; install Python 3.11+ to enable local AI & plugin features."
+          releaseBody: ${{ env.RELEASE_BODY }}
           releaseDraft: false
           prerelease: false

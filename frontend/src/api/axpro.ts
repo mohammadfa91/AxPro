@@ -805,7 +805,7 @@ export const AXPRO_GITHUB_REPO_URL = "https://github.com/mohammadfa91/AxPro";
 export const AXPRO_GITHUB_RELEASES_URL = "https://github.com/mohammadfa91/AxPro/releases";
 
 export async function getAppVersion(): Promise<string> {
-  if (!isTauriRuntime()) return "0.1.5";
+  if (!isTauriRuntime()) return "0.1.6";
   return invoke<string>("get_app_version");
 }
 
@@ -815,6 +815,29 @@ export async function openExternalUrl(url: string): Promise<void> {
     return;
   }
   return invoke<void>("open_external_url", { url });
+}
+
+export async function revealInExplorer(path: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("reveal_in_explorer", { path });
+}
+
+export async function openDetachedTabWindow(
+  payloadJson: string,
+  screenX?: number,
+  screenY?: number,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("open_detached_tab_window", {
+    payloadJson,
+    screenX: screenX ?? null,
+    screenY: screenY ?? null,
+  });
+}
+
+export async function takeDetachedTab(token: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("take_detached_tab", { token });
 }
 
 export async function checkForUpdates(): Promise<UpdateCheckResult> {

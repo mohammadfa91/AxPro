@@ -4,6 +4,8 @@ interface DropActionModalProps {
   open: boolean;
   fileNames: string[];
   isEditMode: boolean;
+  splitPaneDisabled?: boolean;
+  splitPaneSubtitle?: string;
   onOpenNewTab: () => void;
   onOpenSplitPane: () => void;
   onPrimaryTargetAction: () => void;
@@ -14,6 +16,8 @@ export function DropActionModal({
   open,
   fileNames,
   isEditMode,
+  splitPaneDisabled = false,
+  splitPaneSubtitle,
   onOpenNewTab,
   onOpenSplitPane,
   onPrimaryTargetAction,
@@ -74,14 +78,22 @@ export function DropActionModal({
 
             <button
               type="button"
+              disabled={splitPaneDisabled}
               onClick={onOpenSplitPane}
-              className="w-full px-3.5 py-2.5 rounded-xl bg-neutral-950/70 hover:bg-neutral-800/80 border border-neutral-800 text-left flex items-center gap-3 cursor-pointer transition-colors"
+              className={`w-full px-3.5 py-2.5 rounded-xl border text-left flex items-center gap-3 transition-colors ${
+                splitPaneDisabled
+                  ? "bg-neutral-950/40 border-neutral-800/70 opacity-45 cursor-not-allowed"
+                  : "bg-neutral-950/70 hover:bg-neutral-800/80 border-neutral-800 cursor-pointer"
+              }`}
             >
               <Columns2 className="w-4 h-4 text-indigo-400 shrink-0" />
               <div>
                 <div className="font-semibold text-neutral-100">Open in Split Pane</div>
                 <div className="text-[11px] text-neutral-400">
-                  Display side-by-side in an adjacent pane for comparison.
+                  {splitPaneSubtitle ??
+                    (splitPaneDisabled
+                      ? "All 6 split panes are already occupied."
+                      : "Display side-by-side in an adjacent pane for comparison.")}
                 </div>
               </div>
             </button>
