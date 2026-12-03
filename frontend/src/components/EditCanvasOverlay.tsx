@@ -289,20 +289,27 @@ function hitTestMoveBox(
   zoom: number,
   allowPivot = false,
 ): MoveHitTarget {
-  const tol = Math.max(5, 11 / Math.max(0.2, zoom));
+  const z = Math.max(0.15, zoom);
+  const screenTol = 8 / z;
+  const { lx, ly } = toLocal(px, py, box);
+  const insideBox = Math.abs(lx) <= box.width / 2 && Math.abs(ly) <= box.height / 2;
+  // When inside a tiny box at high zoom, keep the center 50% dedicated to Move
+  const handleTol = insideBox
+    ? Math.min(screenTol, Math.max(0.2, Math.min(box.width, box.height) * 0.25))
+    : screenTol;
 
   // 1. Center Pivot handle (only interactive when pivot edit mode is active via double-click)
   if (allowPivot) {
     const pivX = box.centerX + box.pivotOffsetX;
     const pivY = box.centerY + box.pivotOffsetY;
-    if (Math.hypot(px - pivX, py - pivY) <= tol * 1.25) {
+    if (Math.hypot(px - pivX, py - pivY) <= screenTol * 1.25) {
       return { kind: "pivot" };
     }
   }
 
   // 2. 8 Resize Handles
   let bestHandle: (typeof HANDLE_SPECS)[number] | null = null;
-  let bestDist = tol;
+  let bestDist = handleTol;
   for (const h of HANDLE_SPECS) {
     const wp = toWorld(h.sx * (box.width / 2), h.sy * (box.height / 2), box);
     const d = Math.hypot(px - wp.x, py - wp.y);
@@ -316,8 +323,7 @@ function hitTestMoveBox(
   }
 
   // 3. Inside rotated bounds -> Move; Outside -> Rotate
-  const { lx, ly } = toLocal(px, py, box);
-  if (Math.abs(lx) <= box.width / 2 && Math.abs(ly) <= box.height / 2) {
+  if (insideBox) {
     return { kind: "translate" };
   }
   return { kind: "rotate" };
@@ -366,10 +372,10 @@ function hitTestLineHandles(
   meta: LineToolMeta,
   zoom: number,
 ): "p1" | "p2" | "move" | null {
-  const tol = Math.max(6, 11 / Math.max(0.25, zoom));
+  const tol = 9 / Math.max(0.15, zoom);
   if (Math.hypot(px - meta.x1, py - meta.y1) <= tol) return "p1";
   if (Math.hypot(px - meta.x2, py - meta.y2) <= tol) return "p2";
-  if (distToSegment(px, py, meta.x1, meta.y1, meta.x2, meta.y2) <= Math.max(tol, meta.strokeWidth / 2 + 4)) {
+  if (distToSegment(px, py, meta.x1, meta.y1, meta.x2, meta.y2) <= Math.max(tol, meta.strokeWidth / 2 + 4 / Math.max(0.25, zoom))) {
     return "move";
   }
   return null;
@@ -1296,7 +1302,7 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     } else if (drag.mode.kind === "pivot") {
       let ox = x - orig.centerX;
       let oy = y - orig.centerY;
-      const snapTol = Math.max(2, 5 / Math.max(0.25, zoom));
+      const snapTol = 5 / Math.max(0.2, zoom);
       if (Math.hypot(ox, oy) <= snapTol) {
         ox = 0;
         oy = 0;

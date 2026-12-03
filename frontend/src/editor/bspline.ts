@@ -167,7 +167,7 @@ export function hitTestBSplineNode(
   y: number,
   zoom: number,
 ): number {
-  const hitRadius = Math.max(5, 9 / Math.max(0.25, zoom));
+  const hitRadius = 9 / Math.max(0.15, zoom);
   const hitSq = hitRadius * hitRadius;
   let bestIdx = -1;
   let bestDist = hitSq;
