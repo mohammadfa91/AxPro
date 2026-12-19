@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, X } from "lucide-react";
 import type {
   EditLayer,
@@ -59,6 +59,8 @@ interface EditCanvasOverlayProps {
   session: EditSession;
   toolSettings: EditToolSettings;
   zoom: number;
+  panX?: number;
+  panY?: number;
   spacePanning: boolean;
   compositeCanvasRef: React.RefObject<HTMLCanvasElement | null>;
   overlayCanvasRef: React.RefObject<HTMLCanvasElement | null>;
@@ -66,6 +68,7 @@ interface EditCanvasOverlayProps {
   onRedrawComposite: () => void;
   onUpdateSession: (next: EditSession) => void;
   onPickColor: (hex: string, target: "primary" | "secondary") => void;
+  onPanBy?: (dPanX: number, dPanY: number) => void;
   onFocusPane?: () => void;
   onTelemetry?: (telemetry: EditLiveTelemetry | null) => void;
 }
@@ -479,11 +482,51 @@ function drawTransformBoxOverlay(
   ctx.restore();
 }
 
+const AUTO_PAN_EDGE_PX = 28;
+const AUTO_PAN_BORDER_SPEED = 360;
+const AUTO_PAN_MAX_SPEED = 960;
+const AUTO_PAN_OUTSIDE_RAMP_PX = 120;
+const AUTO_PAN_VIEW_PAD = 24;
+
+function computeAutoPanSpeed(overflowPx: number): number {
+  if (overflowPx <= 0) return 0;
+  if (overflowPx <= AUTO_PAN_EDGE_PX) {
+    return (overflowPx / AUTO_PAN_EDGE_PX) * AUTO_PAN_BORDER_SPEED;
+  }
+  const extraT = Math.min(1, (overflowPx - AUTO_PAN_EDGE_PX) / AUTO_PAN_OUTSIDE_RAMP_PX);
+  return AUTO_PAN_BORDER_SPEED + extraT * (AUTO_PAN_MAX_SPEED - AUTO_PAN_BORDER_SPEED);
+}
+
+function computeAxisAutoPan(
+  cursor: number,
+  minEdge: number,
+  maxEdge: number,
+  imgMin: number,
+  imgMax: number,
+  dtSec: number,
+): number {
+  if (cursor < minEdge + AUTO_PAN_EDGE_PX) {
+    const overflow = minEdge + AUTO_PAN_EDGE_PX - cursor;
+    const maxAllowed = minEdge + AUTO_PAN_VIEW_PAD - imgMin;
+    if (maxAllowed <= 0.5) return 0;
+    return Math.min(maxAllowed, computeAutoPanSpeed(overflow) * dtSec);
+  }
+  if (cursor > maxEdge - AUTO_PAN_EDGE_PX) {
+    const overflow = cursor - (maxEdge - AUTO_PAN_EDGE_PX);
+    const maxAllowed = imgMax - (maxEdge - AUTO_PAN_VIEW_PAD);
+    if (maxAllowed <= 0.5) return 0;
+    return -Math.min(maxAllowed, computeAutoPanSpeed(overflow) * dtSec);
+  }
+  return 0;
+}
+
 export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
   paneIndex,
   session,
   toolSettings,
   zoom,
+  panX = 0,
+  panY = 0,
   spacePanning,
   compositeCanvasRef,
   overlayCanvasRef,
@@ -491,6 +534,7 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
   onRedrawComposite,
   onUpdateSession,
   onPickColor,
+  onPanBy,
   onFocusPane,
   onTelemetry,
 }) => {
@@ -521,6 +565,13 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
   settingsRef.current = toolSettings;
   const onUpdateSessionRef = useRef(onUpdateSession);
   onUpdateSessionRef.current = onUpdateSession;
+  const onPanByRef = useRef(onPanBy);
+  onPanByRef.current = onPanBy;
+  const lastClientRef = useRef<{ x: number; y: number } | null>(null);
+  const lastAltKeyRef = useRef<boolean>(false);
+  const pointerInsideOverlayRef = useRef<boolean>(false);
+  const autoPanRafRef = useRef<number | null>(null);
+  const autoPanLastTsRef = useRef<number>(0);
 
   const setBsplineDraft = (next: BSplineNode[]) => {
     bsplineNodesRef.current = next;
@@ -528,6 +579,87 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
   };
 
   const isPanPassive = spacePanning || toolSettings.tool === "hand";
+  const isPanPassiveRef = useRef(isPanPassive);
+  isPanPassiveRef.current = isPanPassive;
+
+  const stopAutoPan = () => {
+    if (autoPanRafRef.current !== null) {
+      window.cancelAnimationFrame(autoPanRafRef.current);
+      autoPanRafRef.current = null;
+    }
+    autoPanLastTsRef.current = 0;
+  };
+
+  const isAutoPanActive = (): boolean => {
+    if (!onPanByRef.current || isPanPassiveRef.current) return false;
+    const drag = dragRef.current;
+    if (drag) {
+      return (
+        drag.kind === "select_box" ||
+        drag.kind === "select_lasso" ||
+        drag.kind === "bspline_node"
+      );
+    }
+    return (
+      settingsRef.current.tool === "select_bspline" &&
+      bsplineNodesRef.current.length > 0 &&
+      pointerInsideOverlayRef.current
+    );
+  };
+
+  const autoPanTick = (ts: number) => {
+    if (!isAutoPanActive()) {
+      stopAutoPan();
+      return;
+    }
+    const lastClient = lastClientRef.current;
+    const hostEl = containerOverlayRef.current;
+    const imgEl = imageBoxRef.current;
+    const panFn = onPanByRef.current;
+    if (!lastClient || !hostEl || !imgEl || !panFn) {
+      autoPanRafRef.current = window.requestAnimationFrame(autoPanTick);
+      return;
+    }
+    const dtSec =
+      autoPanLastTsRef.current > 0
+        ? Math.min(0.05, Math.max(0.001, (ts - autoPanLastTsRef.current) / 1000))
+        : 1 / 60;
+    autoPanLastTsRef.current = ts;
+
+    const hostRect = hostEl.getBoundingClientRect();
+    const imgRect = imgEl.getBoundingClientRect();
+    const dPanX = computeAxisAutoPan(
+      lastClient.x,
+      hostRect.left,
+      hostRect.right,
+      imgRect.left,
+      imgRect.right,
+      dtSec,
+    );
+    const dPanY = computeAxisAutoPan(
+      lastClient.y,
+      hostRect.top,
+      hostRect.bottom,
+      imgRect.top,
+      imgRect.bottom,
+      dtSec,
+    );
+    if (Math.abs(dPanX) > 0.01 || Math.abs(dPanY) > 0.01) {
+      panFn(dPanX, dPanY);
+    }
+    autoPanRafRef.current = window.requestAnimationFrame(autoPanTick);
+  };
+
+  const ensureAutoPanRunning = () => {
+    if (!isAutoPanActive()) {
+      stopAutoPan();
+      return;
+    }
+    if (autoPanRafRef.current === null) {
+      autoPanLastTsRef.current = 0;
+      autoPanRafRef.current = window.requestAnimationFrame(autoPanTick);
+    }
+  };
 
   // Active box for Move handles (excluded when active floating element is a 2-point Straight Line)
   const getVisibleTransformBox = (): TransformBox | null => {
@@ -934,6 +1066,7 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
   };
 
   const cancelBSplineDraft = () => {
+    stopAutoPan();
     dragRef.current = null;
     bsplineBaseSelRef.current = null;
     bsplineSelModeRef.current = "replace";
@@ -1019,6 +1152,47 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     }, 110);
     return () => window.clearInterval(id);
   }, [session.selection, session.floating, toolSettings.tool, zoom]);
+
+  // Keep live selection coordinates locked under the cursor immediately after viewport auto-pan
+  useLayoutEffect(() => {
+    if (!isAutoPanActive()) return;
+    const lastClient = lastClientRef.current;
+    const imageBox = imageBoxRef.current;
+    if (!lastClient || !imageBox) return;
+    const { x, y } = toImageCoords(
+      lastClient.x,
+      lastClient.y,
+      imageBox,
+      session.width,
+      session.height,
+    );
+    hoverPtRef.current = { x, y };
+    const drag = dragRef.current;
+    if (drag?.kind === "select_box") {
+      drag.curX = x;
+      drag.curY = y;
+    } else if (drag?.kind === "select_lasso") {
+      const prev = drag.points[drag.points.length - 1];
+      if (!prev || Math.hypot(x - prev.x, y - prev.y) >= 1.5) {
+        drag.points.push({ x, y });
+      }
+    } else if (drag?.kind === "bspline_node") {
+      if (Math.hypot(x - drag.startX, y - drag.startY) >= 2) drag.moved = true;
+      bsplineNodesRef.current = bsplineNodesRef.current.map((n, idx) =>
+        idx === drag.nodeIndex ? { ...n, x, y } : n,
+      );
+    }
+    updateCursorPreviewAndTelemetry(lastClient.x, lastClient.y, x, y, lastAltKeyRef.current);
+    redrawOverlay();
+  }, [panX, panY, zoom]);
+
+  useEffect(() => {
+    if (!isAutoPanActive()) {
+      stopAutoPan();
+    }
+  }, [toolSettings.tool, spacePanning]);
+
+  useEffect(() => stopAutoPan, []);
 
   const readCompositePixel = (
     x: number,
@@ -1674,6 +1848,9 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     }
 
     if (t === "select_rect" || t === "select_ellipse") {
+      lastClientRef.current = { x: e.clientX, y: e.clientY };
+      lastAltKeyRef.current = e.altKey;
+      pointerInsideOverlayRef.current = true;
       dragRef.current = {
         kind: "select_box",
         mode: t === "select_ellipse" ? "ellipse" : "rect",
@@ -1686,11 +1863,15 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
         curY: y,
         shiftHeld: e.shiftKey,
       };
+      ensureAutoPanRunning();
       redrawOverlay();
       return;
     }
 
     if (t === "select_lasso") {
+      lastClientRef.current = { x: e.clientX, y: e.clientY };
+      lastAltKeyRef.current = e.altKey;
+      pointerInsideOverlayRef.current = true;
       dragRef.current = {
         kind: "select_lasso",
         selMode,
@@ -1698,6 +1879,7 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
         pointerId: e.pointerId,
         points: [{ x, y }],
       };
+      ensureAutoPanRunning();
       redrawOverlay();
       return;
     }
@@ -1720,6 +1902,9 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
           return;
         }
         e.currentTarget.setPointerCapture(e.pointerId);
+        lastClientRef.current = { x: e.clientX, y: e.clientY };
+        lastAltKeyRef.current = e.altKey;
+        pointerInsideOverlayRef.current = true;
         dragRef.current = {
           kind: "bspline_node",
           pointerId: e.pointerId,
@@ -1728,6 +1913,7 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
           startY: y,
           moved: false,
         };
+        ensureAutoPanRunning();
         redrawOverlay();
         return;
       }
@@ -1750,7 +1936,11 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
         ...nodes,
         { x, y, sharp: e.shiftKey || bsplineNextCornerRef.current },
       ];
+      lastClientRef.current = { x: e.clientX, y: e.clientY };
+      lastAltKeyRef.current = e.altKey;
+      pointerInsideOverlayRef.current = true;
       setBsplineDraft(nextNodes);
+      ensureAutoPanRunning();
       updateCursorPreviewAndTelemetry(e.clientX, e.clientY, x, y, e.altKey);
       redrawOverlay();
       return;
@@ -1844,11 +2034,15 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const imageBox = imageBoxRef.current;
     if (!imageBox) return;
+    lastClientRef.current = { x: e.clientX, y: e.clientY };
+    lastAltKeyRef.current = e.altKey;
+    pointerInsideOverlayRef.current = true;
     const { x, y } = toImageCoords(e.clientX, e.clientY, imageBox, session.width, session.height);
     hoverPtRef.current = { x, y };
 
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) {
+      ensureAutoPanRunning();
       updateCursorForPoint(x, y);
       updateCursorPreviewAndTelemetry(e.clientX, e.clientY, x, y, e.altKey);
       redrawOverlay();
@@ -1876,12 +2070,14 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       drag.curX = x;
       drag.curY = y;
       drag.shiftHeld = e.shiftKey;
+      ensureAutoPanRunning();
       updateCursorPreviewAndTelemetry(e.clientX, e.clientY, x, y, e.altKey);
       redrawOverlay();
       return;
     }
 
     if (drag.kind === "select_lasso") {
+      ensureAutoPanRunning();
       const prev = drag.points[drag.points.length - 1];
       if (!prev || Math.hypot(x - prev.x, y - prev.y) >= 1.5) {
         drag.points.push({ x, y });
@@ -1897,6 +2093,7 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
         idx === drag.nodeIndex ? { ...n, x, y } : n,
       );
       setBsplineDraft(updated);
+      ensureAutoPanRunning();
       updateCursorPreviewAndTelemetry(e.clientX, e.clientY, x, y, e.altKey);
       redrawOverlay();
       return;
@@ -1983,6 +2180,9 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
+    if (!isAutoPanActive()) {
+      stopAutoPan();
+    }
 
     if (drag.kind === "eyedrop") {
       return;
@@ -2045,6 +2245,7 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
         }
       }
       const combined = combineSelections(drag.baseSelection, nextPiece, drag.selMode);
+      stopAutoPan();
       onUpdateSession({ ...session, selection: combined, floating: null, revision: session.revision + 1 });
       return;
     }
@@ -2055,6 +2256,7 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
         featherPx: toolSettings.selectionFeather,
       });
       const combined = combineSelections(drag.baseSelection, piece, drag.selMode);
+      stopAutoPan();
       onUpdateSession({ ...session, selection: combined, floating: null, revision: session.revision + 1 });
       return;
     }
@@ -2071,6 +2273,8 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
           commitBSplineDraft(nodes);
           return;
         }
+      } else {
+        setBsplineDraft(nodes);
       }
       redrawOverlay();
       return;
@@ -2150,7 +2354,27 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
     }
   };
 
+  const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (drag && drag.pointerId === e.pointerId) {
+      dragRef.current = null;
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      if (drag.kind === "bspline_node") {
+        setBsplineDraft(bsplineNodesRef.current);
+      }
+    }
+    pointerInsideOverlayRef.current = false;
+    stopAutoPan();
+    redrawOverlay();
+  };
+
   const handlePointerLeave = () => {
+    pointerInsideOverlayRef.current = false;
+    if (!dragRef.current) {
+      stopAutoPan();
+    }
     hoverPtRef.current = null;
     if (previewPillRef.current) {
       previewPillRef.current.style.opacity = "0";
@@ -2226,6 +2450,7 @@ export const EditCanvasOverlay: React.FC<EditCanvasOverlayProps> = ({
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerCancel}
       onPointerLeave={handlePointerLeave}
       onDoubleClick={(e) => {
         if (isPanPassive) return;

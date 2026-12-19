@@ -1,4 +1,13 @@
-import { ChevronLeft, ChevronRight, FolderOpen, ImagePlus, Upload, X } from "lucide-react";
+import {
+  ArrowLeftRight,
+  ChevronLeft,
+  ChevronRight,
+  FolderOpen,
+  GripVertical,
+  ImagePlus,
+  Upload,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BackdropMode, EngineStatus, ImageEntry, MaskEditorState, OverlayBox } from "../api/axpro";
 import { parentDirOf, resolveImageSrc } from "../api/axpro";
@@ -49,6 +58,9 @@ interface ViewerPaneProps {
   canPrev?: boolean;
   canNext?: boolean;
   isDraggingOver?: boolean;
+  isPaneDragSource?: boolean;
+  paneDropKind?: "swap" | "move" | null;
+  onStartPaneDrag?: (e: React.PointerEvent<HTMLDivElement>) => void;
   editSession?: EditSession | null;
   isEditMode?: boolean;
   toolSettings?: EditToolSettings;
@@ -107,6 +119,9 @@ export function ViewerPane({
   canPrev = false,
   canNext = false,
   isDraggingOver = false,
+  isPaneDragSource = false,
+  paneDropKind = null,
+  onStartPaneDrag,
   editSession = null,
   isEditMode = false,
   toolSettings,
@@ -374,6 +389,15 @@ export function ViewerPane({
     }
   };
 
+  const handleAutoPanBy = useCallback((dPanX: number, dPanY: number) => {
+    const cur = transformRef.current;
+    const nextPanX = cur.panX + dPanX;
+    const nextPanY = cur.panY + dPanY;
+    const next = { ...cur, panX: nextPanX, panY: nextPanY, fitMode: false };
+    transformRef.current = next;
+    onTransformChangeRef.current(next, { zoomRatio: 1, dPanX, dPanY });
+  }, []);
+
   const handleDoubleClick = () => {
     if (!natural || cropActive || isEditInteractive) return;
     if (transformRef.current.fitMode) {
@@ -414,9 +438,28 @@ export function ViewerPane({
           className="absolute top-2 left-2 right-2 z-20 flex items-start justify-between gap-2 pointer-events-none"
         >
           <div
-            title={entry ? entry.originPath ?? entry.path : undefined}
-            className="pointer-events-auto flex items-start gap-1.5 px-2 py-1 rounded-md bg-neutral-950/85 border border-neutral-800 backdrop-blur text-[11px] max-w-[85%] min-w-0"
+            onPointerDown={(e) => {
+              if (e.button !== 0 || !entry || !onStartPaneDrag) return;
+              e.stopPropagation();
+              onFocus?.();
+              onStartPaneDrag(e);
+            }}
+            title={
+              entry && onStartPaneDrag
+                ? `Drag to move or swap Pane ${paneLabel ?? ""} with another pane\n${entry.originPath ?? entry.path}`
+                : entry
+                  ? entry.originPath ?? entry.path
+                  : undefined
+            }
+            className={`pointer-events-auto flex items-start gap-1.5 px-2 py-1 rounded-md bg-neutral-950/85 border border-neutral-800 backdrop-blur text-[11px] max-w-[85%] min-w-0 transition-opacity ${
+              entry && onStartPaneDrag
+                ? "cursor-grab active:cursor-grabbing hover:border-neutral-600"
+                : ""
+            } ${isPaneDragSource ? "opacity-50 border-sky-400/60" : ""}`}
           >
+            {entry && onStartPaneDrag && (
+              <GripVertical className="mt-0.5 w-3.5 h-3.5 text-neutral-500 shrink-0 -ml-0.5" />
+            )}
             {paneLabel && (
               <span
                 className={`mt-0.5 px-1.5 py-0.2 rounded font-semibold shrink-0 ${
@@ -560,6 +603,8 @@ export function ViewerPane({
             session={editSession}
             toolSettings={toolSettings}
             zoom={transform.zoom}
+            panX={transform.panX}
+            panY={transform.panY}
             spacePanning={spacePanning}
             compositeCanvasRef={compositeCanvasRef}
             overlayCanvasRef={editOverlayCanvasRef}
@@ -567,6 +612,7 @@ export function ViewerPane({
             onRedrawComposite={redrawComposite}
             onUpdateSession={onUpdateEditSession}
             onPickColor={onPickColor}
+            onPanBy={handleAutoPanBy}
             onFocusPane={onFocus}
             onTelemetry={onEditTelemetry}
           />
@@ -818,6 +864,19 @@ export function ViewerPane({
           >
             Exit (Esc)
           </button>
+        </div>
+      )}
+
+      {paneDropKind && (
+        <div className="absolute inset-2 z-40 rounded-xl border-2 border-dashed border-sky-400 bg-sky-500/12 backdrop-blur-[1px] flex flex-col items-center justify-center pointer-events-none">
+          <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-neutral-950/90 border border-sky-400/60 text-xs font-semibold text-sky-200 shadow-xl">
+            <ArrowLeftRight className="w-3.5 h-3.5 text-sky-400" />
+            <span>
+              {paneDropKind === "swap"
+                ? `Swap with Pane ${paneLabel ?? ""}`
+                : `Move to Pane ${paneLabel ?? ""}`}
+            </span>
+          </div>
         </div>
       )}
 

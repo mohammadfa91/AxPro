@@ -48,6 +48,7 @@ const SHORTCUTS: [string, string][] = [
   ["Ctrl+B", "Batch Convert, Resize & Presets"],
   ["Ctrl+Z / Ctrl+Y", "Undo / Redo in Studio Mode"],
   ["Ctrl+C / Ctrl+V", "Copy RGBA image / Paste image from clipboard"],
+  ["Ctrl+,", "Open Settings"],
   ["Esc", "Exit Preview Mode or close modal"],
 ];
 

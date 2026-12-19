@@ -229,6 +229,38 @@ export interface ExportSaveResult {
 
 export type BackdropMode = "checker-dark" | "checker-light" | "solid-black" | "solid-white";
 
+export interface AppSettings {
+  prevent_multiple_windows: boolean;
+  focus_window_on_external_open: boolean;
+  default_backdrop: BackdropMode;
+  auto_check_updates: boolean;
+}
+
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  prevent_multiple_windows: true,
+  focus_window_on_external_open: true,
+  default_backdrop: "checker-dark",
+  auto_check_updates: true,
+};
+
+export const SUPPORTED_IMAGE_EXTENSIONS: string[] = [
+  "png",
+  "jpg",
+  "jpeg",
+  "webp",
+  "avif",
+  "bmp",
+  "gif",
+  "svg",
+  "tif",
+  "tiff",
+  "ico",
+  "heic",
+  "heif",
+  "jxl",
+  "tga",
+];
+
 export const NATIVE_EXPORT_FORMATS: ExportFormatSpec[] = [
   { id: "png", label: "PNG (Lossless Alpha)", pillow_format: "PNG", default_ext: "png", extensions: ["png"], supports_alpha: true, supports_quality: false, supports_lossless: true, supports_metadata: false },
   { id: "jpg", label: "JPEG (Compact Photo)", pillow_format: "JPEG", default_ext: "jpg", extensions: ["jpg", "jpeg"], supports_alpha: false, supports_quality: true, supports_lossless: false, supports_metadata: false },
@@ -879,4 +911,77 @@ export async function installPythonEngine(): Promise<void> {
 export async function retryStartEngine(): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke<void>("retry_start_engine");
+}
+
+const SETTINGS_STORAGE_KEY = "axpro.settings";
+
+const VALID_BACKDROPS: BackdropMode[] = [
+  "checker-dark",
+  "checker-light",
+  "solid-black",
+  "solid-white",
+];
+
+export function normalizeAppSettings(raw?: Partial<AppSettings> | null): AppSettings {
+  const backdrop =
+    raw?.default_backdrop && VALID_BACKDROPS.includes(raw.default_backdrop)
+      ? raw.default_backdrop
+      : DEFAULT_APP_SETTINGS.default_backdrop;
+  return {
+    prevent_multiple_windows:
+      typeof raw?.prevent_multiple_windows === "boolean"
+        ? raw.prevent_multiple_windows
+        : DEFAULT_APP_SETTINGS.prevent_multiple_windows,
+    focus_window_on_external_open:
+      typeof raw?.focus_window_on_external_open === "boolean"
+        ? raw.focus_window_on_external_open
+        : DEFAULT_APP_SETTINGS.focus_window_on_external_open,
+    default_backdrop: backdrop,
+    auto_check_updates:
+      typeof raw?.auto_check_updates === "boolean"
+        ? raw.auto_check_updates
+        : DEFAULT_APP_SETTINGS.auto_check_updates,
+  };
+}
+
+export async function getAppSettings(): Promise<AppSettings> {
+  if (!isTauriRuntime()) {
+    try {
+      const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+      return raw ? normalizeAppSettings(JSON.parse(raw) as Partial<AppSettings>) : DEFAULT_APP_SETTINGS;
+    } catch {
+      return DEFAULT_APP_SETTINGS;
+    }
+  }
+  const loaded = await invoke<AppSettings>("get_app_settings");
+  return normalizeAppSettings(loaded);
+}
+
+export async function saveAppSettings(settings: AppSettings): Promise<AppSettings> {
+  const normalized = normalizeAppSettings(settings);
+  if (!isTauriRuntime()) {
+    try {
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(normalized));
+    } catch {
+      // Ignore storage write failure
+    }
+    return normalized;
+  }
+  const saved = await invoke<AppSettings>("save_app_settings", { settings: normalized });
+  return normalizeAppSettings(saved);
+}
+
+export async function consumePendingExternalPaths(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<string[]>("consume_pending_external_paths");
+}
+
+export async function getClipboardImageDimensions(): Promise<{
+  width: number;
+  height: number;
+} | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<{ width: number; height: number } | null>(
+    "get_clipboard_image_dimensions",
+  );
 }

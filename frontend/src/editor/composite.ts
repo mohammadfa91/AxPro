@@ -587,25 +587,44 @@ export function updateFloatingTextMeta(
   });
 }
 
-export async function createPastedFloatingSession(
+export type PasteSizeMode = "expand" | "keep" | "resize";
+
+export function createPastedFloatingSessionFromImage(
   srcSession: EditSession,
-  src: string,
+  img: HTMLImageElement,
   name: string,
   targetPlacement?: { x: number; y: number; expectedW: number; expectedH: number } | null,
-): Promise<EditSession> {
-  const session = srcSession.floating ? commitFloatingSelection(srcSession, true) : srcSession;
-  const img = await loadImageElement(src);
+  sizeMode: PasteSizeMode = "resize",
+): EditSession {
+  const baseSession = srcSession.floating
+    ? commitFloatingSelection(srcSession, true)
+    : srcSession;
   const iw = Math.max(1, img.naturalWidth || img.width);
   const ih = Math.max(1, img.naturalHeight || img.height);
+
+  let session = baseSession;
+  if (sizeMode === "expand" && (iw > baseSession.width || ih > baseSession.height)) {
+    const targetW = Math.max(baseSession.width, iw);
+    const targetH = Math.max(baseSession.height, ih);
+    session = resizeCanvasSession(baseSession, targetW, targetH, 0, 0);
+  }
+
   const useExactPlacement =
     targetPlacement != null &&
     iw === targetPlacement.expectedW &&
     ih === targetPlacement.expectedH &&
     iw <= session.width &&
     ih <= session.height;
-  const scale = useExactPlacement
-    ? 1
-    : Math.min(1, session.width / iw, session.height / ih);
+
+  let scale = 1;
+  if (!useExactPlacement) {
+    if (sizeMode === "keep") {
+      scale = 1;
+    } else {
+      scale = Math.min(1, session.width / iw, session.height / ih);
+    }
+  }
+
   const dw = Math.max(1, Math.round(iw * scale));
   const dh = Math.max(1, Math.round(ih * scale));
   const dx = useExactPlacement
@@ -618,9 +637,24 @@ export async function createPastedFloatingSession(
   const bitmap = createLayerCanvas(dw, dh);
   const bmCtx = bitmap.getContext("2d");
   if (bmCtx) {
+    if (dw !== iw || dh !== ih) {
+      bmCtx.imageSmoothingEnabled = true;
+      bmCtx.imageSmoothingQuality = "high";
+    }
     bmCtx.drawImage(img, 0, 0, dw, dh);
   }
   return mountFloatingBitmap(session, bitmap, dx, dy, `Paste ${name}`);
+}
+
+export async function createPastedFloatingSession(
+  srcSession: EditSession,
+  src: string,
+  name: string,
+  targetPlacement?: { x: number; y: number; expectedW: number; expectedH: number } | null,
+  sizeMode: PasteSizeMode = "resize",
+): Promise<EditSession> {
+  const img = await loadImageElement(src);
+  return createPastedFloatingSessionFromImage(srcSession, img, name, targetPlacement, sizeMode);
 }
 
 export function renderFloatingToCanvas(

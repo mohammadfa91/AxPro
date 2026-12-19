@@ -2,6 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  ArrowLeftRight,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -21,6 +22,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Settings,
   Sparkles,
   Trash2,
   Undo2,
@@ -32,6 +34,7 @@ import { type SetStateAction, useCallback, useEffect, useMemo, useRef, useState 
 import type {
   AIDownloadInfo,
   AIStatusResponse,
+  AppSettings,
   BackdropMode,
   BatchJobStatus,
   EngineStatus,
@@ -49,13 +52,16 @@ import {
   AXPRO_GITHUB_RELEASES_URL,
   AXPRO_GITHUB_REPO_URL,
   checkForUpdates,
+  consumePendingExternalPaths,
   dataUrlByteSize,
+  DEFAULT_APP_SETTINGS,
   engineBaseUrl,
   entryToImageB64IfNeeded,
   fetchAIStatus,
   fetchExportFormats,
   fetchImageInfo,
   fetchTools,
+  getAppSettings,
   getAppVersion,
   getEngineStatus,
   getLaunchTarget,
@@ -71,6 +77,7 @@ import {
   requestExportSave,
   resolveImageSrc,
   revealInExplorer,
+  saveAppSettings,
   takeDetachedTab,
   transformEngineImage,
 } from "./api/axpro";
@@ -81,11 +88,13 @@ import { EditStatusBar } from "./components/EditStatusBar";
 import { EditToolDock } from "./components/EditToolDock";
 import { EditToolOptionsBar } from "./components/EditToolOptionsBar";
 import { DropActionModal } from "./components/DropActionModal";
+import { PasteSizeModal } from "./components/PasteSizeModal";
 import { Filmstrip } from "./components/Filmstrip";
 import { ItemInspectorModal } from "./components/ItemInspectorModal";
 import type { MaskCanvasHandle } from "./components/MaskCanvasLayer";
 import { NewImageModal, type NewCanvasFill } from "./components/NewImageModal";
 import { SaveAsModal } from "./components/SaveAsModal";
+import { SettingsModal } from "./components/SettingsModal";
 import { SplitPaneLimitModal } from "./components/SplitPaneLimitModal";
 import { StudioPanel } from "./components/StudioPanel";
 import { TabBar, type TabBarItem } from "./components/TabBar";
@@ -105,11 +114,13 @@ import {
   commitFloatingSelection,
   compositeLayersToCanvas,
   createEditSessionFromSrc,
-  createPastedFloatingSession,
+  createPastedFloatingSessionFromImage,
   cropSessionToSelection,
   exportSessionPngDataUrl,
   extractSelectionCanvas,
+  loadImageElement,
   nudgeSelectionOrFloating,
+  type PasteSizeMode,
   syncFloatingFromToolSettings,
 } from "./editor/composite";
 import { nativeTransformImageDataUrl } from "./editor/nativeOps";
@@ -421,7 +432,11 @@ export default function App() {
   }, []);
 
   const openEntryInNewTab = useCallback(
-    (entry: ImageEntry, files?: ImageEntry[]) => {
+    (
+      entry: ImageEntry,
+      files?: ImageEntry[],
+      options?: { reuseSingleEmptyTab?: boolean },
+    ) => {
       const initialPane: PaneState = {
         ...makeEmptyPane(),
         entry,
@@ -432,18 +447,36 @@ export default function App() {
       const nextPanes = EMPTY_PANES();
       nextPanes[0] = initialPane;
       const fresh = createWorkspaceTab({ panes: nextPanes, activePaneIndex: 0, layout: "1" });
+      let targetTabId = fresh.id;
       setCropActive(false);
       setCropRect(null);
       setMaskEditor((m) => (m.active ? { ...m, active: false } : m));
-      setTabsState((prev) => ({
-        tabs: [...prev.tabs, fresh],
-        activeTabId: fresh.id,
-      }));
+      setTabsState((prev) => {
+        const canReuseEmpty =
+          Boolean(options?.reuseSingleEmptyTab) &&
+          prev.tabs.length === 1 &&
+          !prev.tabs[0].studioOpen &&
+          prev.tabs[0].panes.every((p) => p.entry === null);
+        if (canReuseEmpty) {
+          targetTabId = prev.tabs[0].id;
+          const reused: WorkspaceTab = {
+            ...prev.tabs[0],
+            panes: nextPanes,
+            activePaneIndex: 0,
+            layout: "1",
+          };
+          return { tabs: [reused], activeTabId: reused.id };
+        }
+        return {
+          tabs: [...prev.tabs, fresh],
+          activeTabId: fresh.id,
+        };
+      });
 
       if (!files && !entry.objectUrl) {
         void openPath(entry.path)
           .then((listing) => {
-            updateTabById(fresh.id, (tab) => ({
+            updateTabById(targetTabId, (tab) => ({
               ...tab,
               panes: tab.panes.map((p, idx) =>
                 idx === 0 && p.entry?.path === entry.path ? { ...p, files: listing.files } : p,
@@ -503,6 +536,116 @@ export default function App() {
       });
     },
     [openEntryInNewTab, updateTabById],
+  );
+
+  const [paneDrag, setPaneDrag] = useState<{
+    sourceIdx: number;
+    targetIdx: number | null;
+    clientX: number;
+    clientY: number;
+    label: string;
+  } | null>(null);
+  const paneDragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => paneDragCleanupRef.current?.(), []);
+
+  const swapOrMovePanes = useCallback(
+    (fromIdx: number, toIdx: number) => {
+      if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= 6 || toIdx >= 6) {
+        return;
+      }
+      setCropActive(false);
+      setCropRect(null);
+      setMaskEditor((m) => (m.active ? { ...m, active: false } : m));
+      setPanes((prev) => {
+        if (fromIdx >= prev.length || toIdx >= prev.length) return prev;
+        const next = [...prev];
+        const tmp = next[fromIdx];
+        next[fromIdx] = next[toIdx];
+        next[toIdx] = tmp;
+        return next;
+      });
+      setActivePaneIndex(toIdx);
+    },
+    [setActivePaneIndex, setPanes],
+  );
+
+  const startPaneDrag = useCallback(
+    (sourceIdx: number, e: React.PointerEvent<HTMLDivElement>) => {
+      const count = visiblePaneCount(layout);
+      const sourcePane = panesRef.current[sourceIdx];
+      if (!sourcePane?.entry || count <= 1) return;
+      paneDragCleanupRef.current?.();
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const label = `Pane ${PANE_LABELS[sourceIdx]} · ${sourcePane.entry.name}`;
+      let started = false;
+      let lastTargetIdx: number | null = null;
+
+      const findTarget = (cx: number, cy: number): number | null => {
+        const el = document.elementFromPoint(cx, cy);
+        const paneEl = el instanceof HTMLElement ? el.closest<HTMLElement>("[data-pane-index]") : null;
+        if (!paneEl) return null;
+        const idx = Number(paneEl.dataset.paneIndex);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= count || idx === sourceIdx) {
+          return null;
+        }
+        return idx;
+      };
+
+      const cleanup = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("keydown", onKeyDown, true);
+        paneDragCleanupRef.current = null;
+      };
+
+      const onMove = (ev: PointerEvent) => {
+        if (!started && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) {
+          return;
+        }
+        started = true;
+        const targetIdx = findTarget(ev.clientX, ev.clientY);
+        lastTargetIdx = targetIdx;
+        setPaneDrag({
+          sourceIdx,
+          targetIdx,
+          clientX: ev.clientX,
+          clientY: ev.clientY,
+          label,
+        });
+      };
+
+      const onUp = (ev: PointerEvent) => {
+        cleanup();
+        const finalTarget = started ? findTarget(ev.clientX, ev.clientY) ?? lastTargetIdx : null;
+        setPaneDrag(null);
+        if (started && finalTarget !== null && finalTarget !== sourceIdx) {
+          swapOrMovePanes(sourceIdx, finalTarget);
+        }
+      };
+
+      const onCancel = () => {
+        cleanup();
+        setPaneDrag(null);
+      };
+
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          onCancel();
+        }
+      };
+
+      paneDragCleanupRef.current = cleanup;
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("keydown", onKeyDown, true);
+    },
+    [layout, swapOrMovePanes],
   );
 
   const movePaneToNewTab = useCallback(
@@ -884,6 +1027,16 @@ export default function App() {
     mode: "current_tab" | "new_tab";
     preferredPaneIndex?: number;
   } | null>(null);
+  const [pendingPaste, setPendingPaste] = useState<{
+    tabId: string;
+    paneIndex: number;
+    objectUrl: string;
+    image: HTMLImageElement;
+    imageWidth: number;
+    imageHeight: number;
+    canvasWidth: number;
+    canvasHeight: number;
+  } | null>(null);
   const [copySuccess, setCopySuccess] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const lastCopiedRegionRef = useRef<{
@@ -900,6 +1053,10 @@ export default function App() {
   const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [activeBatchJob, setActiveBatchJob] = useState<BatchJobStatus | null>(null);
   const [helpModalOpen, setHelpModalOpen] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [appSettings, setAppSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsSaveError, setSettingsSaveError] = useState<string | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [appVersion, setAppVersion] = useState("0.1.5");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
@@ -1229,15 +1386,84 @@ export default function App() {
   const loadTargetPathRef = useRef(loadTargetPath);
   loadTargetPathRef.current = loadTargetPath;
 
+  const openExternalPathsInNewTabs = useCallback(
+    async (paths: string[]) => {
+      for (const rawPath of paths) {
+        const trimmed = rawPath.trim();
+        if (!trimmed) continue;
+        try {
+          const listing = await openPath(trimmed);
+          const chosen =
+            listing.files.find((f) => f.path === listing.active_file) ??
+            listing.files[0] ??
+            null;
+          if (chosen) {
+            openEntryInNewTab(chosen, listing.files, { reuseSingleEmptyTab: true });
+          }
+        } catch (err) {
+          console.error("Failed to open external path in new tab:", trimmed, err);
+        }
+      }
+    },
+    [openEntryInNewTab],
+  );
+  const openExternalPathsInNewTabsRef = useRef(openExternalPathsInNewTabs);
+  openExternalPathsInNewTabsRef.current = openExternalPathsInNewTabs;
+
+  const appSettingsRef = useRef(appSettings);
+  appSettingsRef.current = appSettings;
+
+  const handleUpdateAppSettings = useCallback(async (next: AppSettings) => {
+    const prevBackdrop = appSettingsRef.current.default_backdrop;
+    setAppSettings(next);
+    if (next.default_backdrop !== prevBackdrop) {
+      setBackdrop(next.default_backdrop);
+    }
+    setSettingsSaving(true);
+    setSettingsSaveError(null);
+    try {
+      const saved = await saveAppSettings(next);
+      setAppSettings(saved);
+    } catch (err) {
+      setSettingsSaveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSettingsSaving(false);
+    }
+  }, []);
+
   // Initial launch path + Engine status + Drag-and-drop (run once on mount)
   useEffect(() => {
     let unlistenEngine: (() => void) | undefined;
     let unlistenDrop: (() => void) | undefined;
     let unlistenClose: (() => void) | undefined;
+    let unlistenExternalOpen: (() => void) | undefined;
+    let unlistenSettings: (() => void) | undefined;
 
     (async () => {
+      try {
+        const loadedSettings = await getAppSettings();
+        setAppSettings(loadedSettings);
+        setBackdrop(loadedSettings.default_backdrop);
+      } catch {
+        // Fall back to default settings
+      }
+
       const status = await getEngineStatus();
       setEngine(status);
+
+      if (isTauriRuntime()) {
+        unlistenSettings = await listen<AppSettings>("axpro://settings-updated", (event) => {
+          setAppSettings(event.payload);
+        });
+        unlistenExternalOpen = await getCurrentWindow().listen<string[]>(
+          "axpro://open-external-paths",
+          (event) => {
+            if (Array.isArray(event.payload) && event.payload.length > 0) {
+              void openExternalPathsInNewTabsRef.current(event.payload);
+            }
+          },
+        );
+      }
 
       const detachToken = new URLSearchParams(window.location.search).get("detach");
       if (detachToken) {
@@ -1299,6 +1525,15 @@ export default function App() {
       }
 
       if (isTauriRuntime()) {
+        try {
+          const queuedPaths = await consumePendingExternalPaths();
+          if (queuedPaths.length > 0) {
+            void openExternalPathsInNewTabsRef.current(queuedPaths);
+          }
+        } catch {
+          // Ignore startup external queue errors
+        }
+
         unlistenClose = await getCurrentWindow().onCloseRequested((event) => {
           if (allowCloseOnceRef.current) return;
           const dirtyTargets = findDirtyTabTargets(tabsRef.current);
@@ -1372,6 +1607,8 @@ export default function App() {
       unlistenEngine?.();
       unlistenDrop?.();
       unlistenClose?.();
+      unlistenExternalOpen?.();
+      unlistenSettings?.();
     };
   }, [findDirtyTabTargets, populateMultipleEntries, setPaneEntry, switchToTab, updateTabById]);
 
@@ -1410,7 +1647,9 @@ export default function App() {
     if (!isTauriRuntime()) return;
     getAppVersion().then(setAppVersion).catch(() => {});
     const timer = window.setTimeout(() => {
-      void handleCheckUpdates(true);
+      if (appSettingsRef.current.auto_check_updates) {
+        void handleCheckUpdates(true);
+      }
     }, 3500);
     let unlistenBatch: (() => void) | undefined;
     listen<BatchJobStatus>("axpro://batch-progress", (ev) => {
@@ -2013,10 +2252,62 @@ export default function App() {
     void handleTransform({ crop: cropRect });
   }, [cropRect, handleTransform]);
 
+  const applyPastedImage = useCallback(
+    (
+      tabId: string,
+      paneIndex: number,
+      image: HTMLImageElement,
+      sizeMode: PasteSizeMode,
+    ) => {
+      const targetTab = tabsRef.current.find((t) => t.id === tabId);
+      const sess = targetTab?.panes[paneIndex]?.editSession;
+      if (!sess) return;
+      const copied = lastCopiedRegionRef.current;
+      const targetPlacement =
+        copied && copied.canvasW === sess.width && copied.canvasH === sess.height
+          ? { x: copied.x, y: copied.y, expectedW: copied.w, expectedH: copied.h }
+          : null;
+      const nextSess = createPastedFloatingSessionFromImage(
+        sess,
+        image,
+        "Pasted Layer",
+        targetPlacement,
+        sizeMode,
+      );
+      updateTabById(tabId, (tab) => ({
+        ...tab,
+        panes: tab.panes.map((p, i) =>
+          i === paneIndex ? { ...p, editSession: nextSess } : p,
+        ),
+      }));
+      // Switch straight into Move mode so pasted region is highlighted with transform handles
+      setEditToolSettings((prev) => ({ ...prev, tool: "move" }));
+      setCropActive(false);
+      setCropRect(null);
+    },
+    [updateTabById],
+  );
+
+  const cancelPendingPaste = useCallback(() => {
+    setPendingPaste((prev) => {
+      if (prev) URL.revokeObjectURL(prev.objectUrl);
+      return null;
+    });
+  }, []);
+
   // Clipboard Paste (Ctrl+V) into active pane (as Layer when Edit Mode + image active)
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
-      if (saveModalOpen || isTypingInField(e.target)) return;
+      if (
+        saveModalOpen ||
+        pendingPaste ||
+        pendingDrop ||
+        pendingUnsaved ||
+        newModalOpen ||
+        isTypingInField(e.target)
+      ) {
+        return;
+      }
       const items = e.clipboardData?.items;
       if (!items) return;
       for (const item of items) {
@@ -2026,24 +2317,37 @@ export default function App() {
           const url = URL.createObjectURL(blob);
           const ext = item.type.split("/")[1] || "png";
           if (studioOpen && activePane.editSession && activeEntry) {
+            e.preventDefault();
+            const targetTabId = activeTabIdRef.current;
             const targetIdx = activePaneIndex;
-            const sess = activePane.editSession;
-            const copied = lastCopiedRegionRef.current;
-            const targetPlacement =
-              copied && copied.canvasW === sess.width && copied.canvasH === sess.height
-                ? { x: copied.x, y: copied.y, expectedW: copied.w, expectedH: copied.h }
-                : null;
-            void createPastedFloatingSession(sess, url, "Pasted Layer", targetPlacement)
-              .then((nextSess) => {
-                setPanes((prev) =>
-                  prev.map((p, i) => (i === targetIdx ? { ...p, editSession: nextSess } : p)),
-                );
-                // Switch straight into Move mode so pasted region is highlighted with transform handles
-                setEditToolSettings((prev) => ({ ...prev, tool: "move" }));
-                setCropActive(false);
-                setCropRect(null);
+            const canvasW = activePane.editSession.width;
+            const canvasH = activePane.editSession.height;
+            void loadImageElement(url)
+              .then((img) => {
+                const iw = Math.max(1, img.naturalWidth || img.width);
+                const ih = Math.max(1, img.naturalHeight || img.height);
+                if (iw > canvasW || ih > canvasH) {
+                  setPendingPaste({
+                    tabId: targetTabId,
+                    paneIndex: targetIdx,
+                    objectUrl: url,
+                    image: img,
+                    imageWidth: iw,
+                    imageHeight: ih,
+                    canvasWidth: canvasW,
+                    canvasHeight: canvasH,
+                  });
+                } else {
+                  try {
+                    applyPastedImage(targetTabId, targetIdx, img, "resize");
+                  } finally {
+                    URL.revokeObjectURL(url);
+                  }
+                }
               })
-              .finally(() => URL.revokeObjectURL(url));
+              .catch(() => {
+                URL.revokeObjectURL(url);
+              });
           } else {
             setPaneEntry(activePaneIndex, {
               path: `clipboard://${Date.now()}.${ext}`,
@@ -2060,11 +2364,27 @@ export default function App() {
     };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, [activePaneIndex, activePane.editSession, activeEntry, saveModalOpen, setPaneEntry, studioOpen]);
+  }, [
+    activePaneIndex,
+    activePane.editSession,
+    activeEntry,
+    applyPastedImage,
+    newModalOpen,
+    pendingDrop,
+    pendingPaste,
+    pendingUnsaved,
+    saveModalOpen,
+    setPaneEntry,
+    studioOpen,
+  ]);
 
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (pendingPaste) {
+        if (e.key === "Escape") cancelPendingPaste();
+        return;
+      }
       if (pendingUnsaved) {
         if (e.key === "Escape") setPendingUnsaved(null);
         return;
@@ -2081,6 +2401,10 @@ export default function App() {
         if (e.key === "Escape") setHelpModalOpen(false);
         return;
       }
+      if (settingsModalOpen) {
+        if (e.key === "Escape") setSettingsModalOpen(false);
+        return;
+      }
       if (updateModalOpen) {
         if (e.key === "Escape") setUpdateModalOpen(false);
         return;
@@ -2091,6 +2415,11 @@ export default function App() {
       }
       if (saveModalOpen) {
         if (e.key === "Escape") setSaveModalOpen(false);
+        return;
+      }
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && (e.key === "," || e.code === "Comma")) {
+        e.preventDefault();
+        setSettingsModalOpen((v) => !v);
         return;
       }
       if (e.key === "F1") {
@@ -2452,8 +2781,11 @@ export default function App() {
     inspectIdx,
     batchModalOpen,
     helpModalOpen,
+    settingsModalOpen,
     updateModalOpen,
     newModalOpen,
+    pendingPaste,
+    cancelPendingPaste,
     pendingUnsaved,
     saveModalOpen,
     cropActive,
@@ -3003,6 +3335,41 @@ export default function App() {
         { type: "separator" },
         ...(paneCount > 1 && panes[ctxPaneIdx]?.entry
           ? [
+              ...(paneCount === 2
+                ? (() => {
+                    const otherIdx = ctxPaneIdx === 0 ? 1 : 0;
+                    const otherOccupied = Boolean(panes[otherIdx]?.entry);
+                    return [
+                      {
+                        id: `ctx-pane-swap-${otherIdx}`,
+                        label: otherOccupied
+                          ? `Swap Pane ${PANE_LABELS[ctxPaneIdx]} ↔ Pane ${PANE_LABELS[otherIdx]}`
+                          : `Move Pane ${PANE_LABELS[ctxPaneIdx]} → Pane ${PANE_LABELS[otherIdx]}`,
+                        icon: ArrowLeftRight,
+                        onSelect: () => swapOrMovePanes(ctxPaneIdx, otherIdx),
+                      } satisfies ContextMenuEntry,
+                    ];
+                  })()
+                : [
+                    {
+                      id: "ctx-pane-move-swap",
+                      label: `Move / Swap Pane ${PANE_LABELS[ctxPaneIdx]}`,
+                      icon: ArrowLeftRight,
+                      submenu: Array.from({ length: paneCount }, (_, otherIdx) => otherIdx)
+                        .filter((otherIdx) => otherIdx !== ctxPaneIdx)
+                        .map((otherIdx) => {
+                          const targetEntry = panes[otherIdx]?.entry;
+                          return {
+                            id: `ctx-pane-target-${otherIdx}`,
+                            label: targetEntry
+                              ? `Swap with Pane ${PANE_LABELS[otherIdx]} (${targetEntry.name})`
+                              : `Move to Pane ${PANE_LABELS[otherIdx]} (Empty)`,
+                            icon: ArrowLeftRight,
+                            onSelect: () => swapOrMovePanes(ctxPaneIdx, otherIdx),
+                          } satisfies ContextMenuEntry;
+                        }),
+                    } satisfies ContextMenuEntry,
+                  ]),
               {
                 id: "ctx-move-pane-tab",
                 label: `Move Pane ${PANE_LABELS[ctxPaneIdx]} to New Tab`,
@@ -3065,6 +3432,13 @@ export default function App() {
         icon: ExternalLink,
         onSelect: () =>
           void openExternalUrl(updateInfo?.release_url || AXPRO_GITHUB_REPO_URL || AXPRO_GITHUB_RELEASES_URL),
+      },
+      {
+        id: "ctx-settings",
+        label: "Settings...",
+        shortcut: "Ctrl+,",
+        icon: Settings,
+        onSelect: () => setSettingsModalOpen(true),
       },
       {
         id: "ctx-help",
@@ -3138,6 +3512,7 @@ export default function App() {
           setSaveModalOpen(true);
         }}
         onOpenBatch={() => setBatchModalOpen(true)}
+        onOpenSettings={() => setSettingsModalOpen(true)}
         onOpenHelp={() => setHelpModalOpen(true)}
         onZoomIn={() => applyZoomFactor(1.2)}
         onZoomOut={() => applyZoomFactor(1 / 1.2)}
@@ -3228,6 +3603,17 @@ export default function App() {
                 canPrev={paneFileIdx > 0}
                 canNext={paneFileIdx >= 0 && paneFileIdx < pane.files.length - 1}
                 isDraggingOver={isDraggingOver && idx === activePaneIndex}
+                isPaneDragSource={paneDrag?.sourceIdx === idx}
+                paneDropKind={
+                  paneDrag && paneDrag.targetIdx === idx
+                    ? pane.entry
+                      ? "swap"
+                      : "move"
+                    : null
+                }
+                onStartPaneDrag={
+                  paneCount > 1 && pane.entry ? (e) => startPaneDrag(idx, e) : undefined
+                }
                 editSession={pane.editSession}
                 isEditMode={studioOpen}
                 toolSettings={editToolSettings}
@@ -3522,6 +3908,25 @@ export default function App() {
         }}
       />
 
+      <PasteSizeModal
+        open={pendingPaste !== null}
+        imageWidth={pendingPaste?.imageWidth ?? 0}
+        imageHeight={pendingPaste?.imageHeight ?? 0}
+        canvasWidth={pendingPaste?.canvasWidth ?? 0}
+        canvasHeight={pendingPaste?.canvasHeight ?? 0}
+        onCancel={cancelPendingPaste}
+        onSelect={(mode) => {
+          const pending = pendingPaste;
+          setPendingPaste(null);
+          if (!pending) return;
+          try {
+            applyPastedImage(pending.tabId, pending.paneIndex, pending.image, mode);
+          } finally {
+            URL.revokeObjectURL(pending.objectUrl);
+          }
+        }}
+      />
+
       <DropActionModal
         open={pendingDrop !== null}
         fileNames={
@@ -3707,6 +4112,7 @@ export default function App() {
         engine={engine}
         backdrop={backdrop}
         suggestSameFormat={saveSuggestSame}
+        hasFreeSplitPane={panes.some((p) => p.entry === null)}
         onClose={() => {
           continueAfterSaveRef.current = null;
           setSaveModalOpen(false);
@@ -3738,7 +4144,7 @@ export default function App() {
             return;
           }
           if (openInComparePane) {
-            const targetIdx = activePaneIndex === 0 ? 1 : 0;
+            if (!panesRef.current.some((p) => p.entry === null)) return;
             try {
               const listing = await openPath(savedPath);
               const chosen =
@@ -3746,9 +4152,7 @@ export default function App() {
                 listing.files[0] ??
                 null;
               if (chosen) {
-                setPaneEntry(targetIdx, chosen, listing.files);
-                if (layout === "1") setLayout("2h");
-                setActivePaneIndex(targetIdx);
+                openEntriesIntoFreePanes([chosen], undefined, listing.files);
                 return;
               }
             } catch {
@@ -3756,9 +4160,7 @@ export default function App() {
             }
             const entries = await inspectDroppedPaths([savedPath]);
             if (entries[0]) {
-              setPaneEntry(targetIdx, entries[0], [entries[0]]);
-              if (layout === "1") setLayout("2h");
-              setActivePaneIndex(targetIdx);
+              openEntriesIntoFreePanes([entries[0]], undefined, [entries[0]]);
             }
           }
         }}
@@ -3842,6 +4244,21 @@ export default function App() {
         onClose={() => setBatchModalOpen(false)}
       />
 
+      <SettingsModal
+        open={settingsModalOpen}
+        settings={appSettings}
+        saving={settingsSaving}
+        saveError={settingsSaveError}
+        onUpdateSettings={(next) => {
+          void handleUpdateAppSettings(next);
+        }}
+        onOpenDiagnostics={() => {
+          setSettingsModalOpen(false);
+          setHelpModalOpen(true);
+        }}
+        onClose={() => setSettingsModalOpen(false)}
+      />
+
       <DiagnosticsModal
         open={helpModalOpen}
         engine={engine}
@@ -3869,6 +4286,23 @@ export default function App() {
         onCheckNow={() => handleCheckUpdates(false)}
         onClose={() => setUpdateModalOpen(false)}
       />
+
+      {paneDrag && (
+        <div
+          style={{ left: `${paneDrag.clientX + 14}px`, top: `${paneDrag.clientY + 14}px` }}
+          className="fixed z-50 pointer-events-none flex items-center gap-2 px-3 py-1.5 rounded-lg bg-neutral-950/92 border border-sky-400/60 shadow-2xl text-[11px] text-neutral-100 max-w-[280px]"
+        >
+          <ArrowLeftRight className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+          <span className="truncate font-medium">{paneDrag.label}</span>
+          {paneDrag.targetIdx !== null && (
+            <span className="shrink-0 text-sky-300 font-semibold">
+              {panes[paneDrag.targetIdx]?.entry
+                ? `↔ ${PANE_LABELS[paneDrag.targetIdx]}`
+                : `→ ${PANE_LABELS[paneDrag.targetIdx]}`}
+            </span>
+          )}
+        </div>
+      )}
 
       {contextMenu && (
         <ContextMenu

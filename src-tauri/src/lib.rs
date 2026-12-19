@@ -1,5 +1,8 @@
+mod clipboard;
 mod engine_setup;
 mod native_images;
+mod settings;
+mod single_instance;
 mod window_state;
 
 use serde::Serialize;
@@ -100,14 +103,14 @@ impl DetachedTabStore {
     }
 }
 
-fn ext_lower(path: &Path) -> String {
+pub(crate) fn ext_lower(path: &Path) -> String {
     path.extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default()
 }
 
-fn is_supported_ext(ext: &str) -> bool {
+pub(crate) fn is_supported_ext(ext: &str) -> bool {
     BROWSER_NATIVE_EXTS.contains(&ext) || ENGINE_DECODED_EXTS.contains(&ext)
 }
 
@@ -1084,7 +1087,86 @@ fn take_detached_tab(store: State<'_, DetachedTabStore>, token: String) -> Optio
         .and_then(|mut guard| guard.remove(&token))
 }
 
+#[derive(Clone)]
+struct IpcHostState(Arc<Mutex<Option<single_instance::IpcCleanupHandle>>>);
+
+#[tauri::command]
+fn get_app_settings(state: State<'_, settings::SettingsState>) -> settings::AppSettings {
+    state
+        .0
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| settings::load_settings())
+}
+
+#[tauri::command]
+fn save_app_settings(
+    app: tauri::AppHandle,
+    state: State<'_, settings::SettingsState>,
+    ipc_host: State<'_, IpcHostState>,
+    pending_paths: State<'_, Arc<single_instance::PendingExternalPaths>>,
+    settings: settings::AppSettings,
+) -> Result<settings::AppSettings, String> {
+    let saved = settings::save_settings(&settings)?;
+    if let Ok(mut guard) = state.0.lock() {
+        *guard = saved.clone();
+    }
+    if saved.prevent_multiple_windows {
+        let needs_host = ipc_host.0.lock().map(|g| g.is_none()).unwrap_or(false);
+        if needs_host {
+            let (_forwarded, maybe_server) = single_instance::init_single_instance(&[], false);
+            if let Some(server) = maybe_server {
+                let cleanup = server.spawn_accept_loop(
+                    app.clone(),
+                    (*state).clone(),
+                    (*pending_paths).clone(),
+                );
+                if let Ok(mut guard) = ipc_host.0.lock() {
+                    *guard = Some(cleanup);
+                }
+            }
+        }
+    }
+    let _ = app.emit("axpro://settings-updated", saved.clone());
+    Ok(saved)
+}
+
+#[tauri::command]
+fn get_clipboard_image_dimensions() -> Option<clipboard::ClipboardImageSize> {
+    clipboard::read_clipboard_image_dimensions()
+}
+
+#[tauri::command]
+fn consume_pending_external_paths(
+    pending: State<'_, Arc<single_instance::PendingExternalPaths>>,
+) -> Vec<String> {
+    pending.consume()
+}
+
 pub fn run() {
+    let initial_settings = settings::load_settings();
+    let raw_args: Vec<String> = std::env::args().collect();
+    let cwd = std::env::current_dir().ok();
+    let launch_paths = single_instance::collect_launch_paths(&raw_args, cwd.as_deref());
+    let (forwarded, ipc_server) = single_instance::init_single_instance(
+        &launch_paths,
+        initial_settings.prevent_multiple_windows,
+    );
+    if forwarded {
+        return;
+    }
+
+    let extra_launch_paths = if launch_paths.len() > 1 {
+        single_instance::filter_supported_open_paths(&launch_paths[1..])
+    } else {
+        Vec::new()
+    };
+    let pending_external_paths = Arc::new(single_instance::PendingExternalPaths::new(
+        extra_launch_paths,
+    ));
+    let settings_state = settings::SettingsState(Arc::new(Mutex::new(initial_settings)));
+    let ipc_host = IpcHostState(Arc::new(Mutex::new(None)));
+
     let engine_state = EngineState(Arc::new(Mutex::new(EngineRuntime {
         status: EngineStatus {
             ready: false,
@@ -1100,11 +1182,19 @@ pub fn run() {
     let setup_win_tracker = win_tracker.clone();
 
     let setup_state = engine_state.clone();
+    let setup_settings = settings_state.clone();
+    let setup_pending = pending_external_paths.clone();
+    let setup_ipc_host = ipc_host.clone();
+    let exit_ipc_host = ipc_host.clone();
+
     let app = tauri::Builder::default()
         .manage(engine_state.clone())
         .manage(install_lock)
         .manage(batch_cancel)
         .manage(detached_tabs)
+        .manage(settings_state)
+        .manage(pending_external_paths)
+        .manage(ipc_host)
         .invoke_handler(tauri::generate_handler![
             get_launch_target,
             open_path,
@@ -1127,10 +1217,24 @@ pub fn run() {
             native_start_batch,
             native_cancel_batch,
             open_detached_tab_window,
-            take_detached_tab
+            take_detached_tab,
+            get_app_settings,
+            save_app_settings,
+            consume_pending_external_paths,
+            get_clipboard_image_dimensions
         ])
         .setup(move |app| {
             setup_win_tracker.restore_and_attach(app.handle());
+            if let Some(server) = ipc_server {
+                let cleanup = server.spawn_accept_loop(
+                    app.handle().clone(),
+                    setup_settings,
+                    setup_pending,
+                );
+                if let Ok(mut guard) = setup_ipc_host.0.lock() {
+                    *guard = Some(cleanup);
+                }
+            }
             spawn_python_engine(app.handle().clone(), setup_state);
             Ok(())
         })
@@ -1140,6 +1244,11 @@ pub fn run() {
     app.run(move |_app_handle, event| {
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
             win_tracker.flush();
+            if let Ok(guard) = exit_ipc_host.0.lock() {
+                if let Some(ref cleanup) = *guard {
+                    cleanup.cleanup();
+                }
+            }
             shutdown_python_engine(&engine_state);
         }
     });

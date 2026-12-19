@@ -1,5 +1,6 @@
 import { ArrowLeftRight, FilePlus2, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import { getClipboardImageDimensions, isTauriRuntime } from "../api/axpro";
 
 export type NewCanvasFill = "white" | "transparent" | "black";
 
@@ -39,6 +40,23 @@ async function readClipboardImageDimensions(): Promise<{
   size: { width: number; height: number } | null;
   blocked: boolean;
 }> {
+  if (isTauriRuntime()) {
+    try {
+      const size = await getClipboardImageDimensions();
+      if (size && size.width > 0 && size.height > 0) {
+        return {
+          size: {
+            width: Math.max(1, Math.min(8192, Math.round(size.width))),
+            height: Math.max(1, Math.min(8192, Math.round(size.height))),
+          },
+          blocked: false,
+        };
+      }
+      return { size: null, blocked: false };
+    } catch {
+      return { size: null, blocked: true };
+    }
+  }
   try {
     if (!navigator.clipboard || !("read" in navigator.clipboard)) {
       return { size: null, blocked: true };

@@ -30,6 +30,7 @@ interface SaveAsModalProps {
   engine: EngineStatus;
   backdrop: BackdropMode;
   suggestSameFormat?: boolean;
+  hasFreeSplitPane?: boolean;
   onClose: () => void;
   onSaved: (savedPath: string, openInComparePane: boolean) => void;
 }
@@ -44,6 +45,7 @@ export function SaveAsModal({
   engine,
   backdrop,
   suggestSameFormat = false,
+  hasFreeSplitPane = true,
   onClose,
   onSaved,
 }: SaveAsModalProps) {
@@ -54,7 +56,7 @@ export function SaveAsModal({
   const [stripMetadata, setStripMetadata] = useState(false);
   const [resizeMode, setResizeMode] = useState("none");
   const [resizeValue, setResizeValue] = useState(1024);
-  const [openComparePane, setOpenComparePane] = useState(true);
+  const [openComparePane, setOpenComparePane] = useState(false);
 
   const [preview, setPreview] = useState<ExportPreviewResult | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
@@ -75,6 +77,7 @@ export function SaveAsModal({
     setError(null);
     setPendingOverwritePath(null);
     setResizeMode("none");
+    setOpenComparePane(false);
     setTransform({ zoom: 1, panX: 0, panY: 0, fitMode: true });
 
     if (suggestSameFormat) {
@@ -381,13 +384,24 @@ export function SaveAsModal({
               </label>
             )}
 
-            <label className="flex items-center justify-between text-xs text-neutral-300 cursor-pointer">
-              <span>Open saved file in Pane B</span>
+            <label
+              className={`flex items-center justify-between text-xs ${
+                hasFreeSplitPane
+                  ? "text-neutral-300 cursor-pointer"
+                  : "text-neutral-500 cursor-not-allowed"
+              }`}
+            >
+              <span>
+                {hasFreeSplitPane
+                  ? "Open saved file in a free split pane"
+                  : "Open in split pane (all 6 occupied)"}
+              </span>
               <input
                 type="checkbox"
-                checked={openComparePane}
+                disabled={!hasFreeSplitPane}
+                checked={hasFreeSplitPane && openComparePane}
                 onChange={(e) => setOpenComparePane(e.target.checked)}
-                className="accent-sky-400 w-4 h-4 cursor-pointer"
+                className="accent-sky-400 w-4 h-4 cursor-pointer disabled:cursor-not-allowed"
               />
             </label>
 

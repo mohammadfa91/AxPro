@@ -1,6 +1,6 @@
 {
   "name": "axpro",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "license": "MIT",
   "description": "AxPro — Fast photo viewer, multi-pane compare, non-destructive layer editor, and local AI/Python image workbench",
   "repository": {

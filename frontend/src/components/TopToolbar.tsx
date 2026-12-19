@@ -14,6 +14,7 @@ import {
   Maximize2,
   Rows2,
   Save,
+  Settings,
   SlidersHorizontal,
   SplitSquareHorizontal,
   Square,
@@ -46,6 +47,7 @@ interface TopToolbarProps {
   onSave: () => void;
   onSaveAs: () => void;
   onOpenBatch: () => void;
+  onOpenSettings: () => void;
   onOpenHelp: () => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
@@ -108,6 +110,7 @@ export function TopToolbar({
   onSave,
   onSaveAs,
   onOpenBatch,
+  onOpenSettings,
   onOpenHelp,
   onZoomIn,
   onZoomOut,
@@ -378,6 +381,15 @@ export function TopToolbar({
         >
           <SlidersHorizontal className="w-3.5 h-3.5" />
           <span className="hidden sm:inline">Studio</span>
+        </button>
+
+        <button
+          onClick={onOpenSettings}
+          title="Settings (Ctrl+,)"
+          aria-label="Settings"
+          className="p-1.5 rounded-md text-neutral-400 hover:text-neutral-100 hover:bg-neutral-800 transition-colors cursor-pointer"
+        >
+          <Settings className="w-4 h-4" />
         </button>
 
         <button
